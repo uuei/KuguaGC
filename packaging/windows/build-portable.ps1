@@ -27,7 +27,13 @@ Copy-Item (Join-Path $RepoRoot "assets\rules\*") (Join-Path $StageDir "assets\ru
 New-Item -ItemType File -Force -Path (Join-Path $StageDir ".portable") | Out-Null
 
 if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
-Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $StageDir,
+    $ZipPath,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
 $Hash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 "$Hash  $(Split-Path $ZipPath -Leaf)" | Out-File -Encoding ascii -NoNewline "$ZipPath.sha256"
 "`n" | Out-File -Encoding ascii -Append -NoNewline "$ZipPath.sha256"

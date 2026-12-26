@@ -676,8 +676,18 @@ fn session0_service_mode_fails_safe_until_ui_heartbeat_and_enforces_ipc_guards()
 #[test]
 fn ipc_client_server_roundtrip_with_governor_runtime() {
     let tmp = TempDir::new().unwrap();
-    let pipe = tmp.path().join("test_uuei_pipe.sock");
-    let pipe_str = pipe.to_string_lossy().into_owned();
+    let pipe_str = if cfg!(target_os = "windows") {
+        format!(
+            r"\\.\pipe\uuei-pulse-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        )
+    } else {
+        tmp.path()
+            .join("test_uuei_pipe.sock")
+            .to_string_lossy()
+            .into_owned()
+    };
 
     let paths = AppPaths {
         config_file: tmp.path().join("uuei-pulse.toml"),

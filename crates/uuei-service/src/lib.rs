@@ -84,7 +84,7 @@ impl GovernorRuntime {
         // Service Mode security invariant: verify `%ProgramData%\UueiPulse` DACL/owner BEFORE reading
         // either `suspended_recovery.json` or `uuei-pulse.toml` (Fail-Closed on untrusted directory)!
         let (dir_verified, whitelist) = if is_service_mode {
-            match uuei_sys::ensure_secure_service_data_dir(&paths.data_dir) {
+            match hal.ensure_secure_service_data_dir(&paths.data_dir) {
                 Ok(()) => (true, WhitelistState::load_fail_closed(&paths.config_file)),
                 Err(err) => (
                     false,
@@ -672,7 +672,10 @@ impl GovernorRuntime {
             }
         }
         if self.is_service_mode {
-            if let Err(err) = uuei_sys::ensure_secure_service_data_dir(&self.paths.data_dir) {
+            if let Err(err) = self
+                .hal
+                .ensure_secure_service_data_dir(&self.paths.data_dir)
+            {
                 return err_res(
                     "INSECURE_DATA_DIR",
                     format!("Refusing to save config into unverified service directory: {err}"),

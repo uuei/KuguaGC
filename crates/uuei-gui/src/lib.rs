@@ -658,6 +658,37 @@ impl UueiPulseApp {
         }
     }
 
+    fn recover_from_fail_closed(&mut self) {
+        let lang = self.config.language;
+        let ui_mode = self.config.ui_mode;
+        let s = strings(lang);
+        let default_cfg = UueiPulseConfig {
+            language: lang,
+            ui_mode,
+            ..Default::default()
+        };
+        match self
+            .backend
+            .dispatch(IpcCommand::RecoverFromFailClosed(default_cfg))
+        {
+            IpcResult::Config(saved) => {
+                self.winapp2_path_input = saved
+                    .cleanup
+                    .winapp2_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.config = saved;
+                self.toast_banner = Some(s.msg_recover_fail_closed_ok.to_string());
+                self.refresh_live_metrics();
+            }
+            IpcResult::Error { code, message } => {
+                self.toast_banner = Some(format!("[{code}] {message}"));
+            }
+            _ => {}
+        }
+    }
+
     /// Traverses `self.treemap` by child index without cloning any subtree nodes.
     fn active_treemap_node(&self) -> Option<&DiskTreemapNode> {
         let mut node = self.treemap.as_ref()?;
@@ -808,22 +839,31 @@ impl eframe::App for UueiPulseApp {
                 });
             });
 
+            let mut trigger_recover = false;
             if let Some(ref st) = self.status {
                 if st.safe_read_only_mode {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(248, 113, 113),
-                        format!(
-                            "[!] {} ({})",
-                            s.banner_fail_closed,
-                            st.safe_mode_reason.as_deref().unwrap_or("")
-                        ),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(248, 113, 113),
+                            format!(
+                                "[!] {} ({})",
+                                s.banner_fail_closed,
+                                st.safe_mode_reason.as_deref().unwrap_or("")
+                            ),
+                        );
+                        if ui.small_button(s.btn_recover_fail_closed).clicked() {
+                            trigger_recover = true;
+                        }
+                    });
                 } else if !st.is_elevated {
                     ui.colored_label(
                         egui::Color32::from_rgb(251, 191, 36),
                         format!("[i] {}", s.banner_portable_limited),
                     );
                 }
+            }
+            if trigger_recover {
+                self.recover_from_fail_closed();
             }
             if self.worker_busy {
                 ui.horizontal(|ui| {
@@ -953,11 +993,16 @@ impl UueiPulseApp {
                     &format!("{} / {}", st.managed_eco_qos_count, st.suspended_count),
                     &format!("{}: {}", s.lbl_total_procs, st.process_count),
                 );
+                let mode_display = match st.mode.as_str() {
+                    "service" => s.lbl_mode_service,
+                    "portable" => s.lbl_mode_portable,
+                    _ => s.lbl_mode_standalone,
+                };
                 metric_card(
                     &mut cols[3],
                     s.card_vram,
                     &format_bytes(st.total_gpu_vram_used_bytes),
-                    &format!("{}: {}", s.lbl_mode, st.mode),
+                    &format!("{}: {}", s.lbl_mode, mode_display),
                 );
             });
 
@@ -1087,7 +1132,7 @@ impl UueiPulseApp {
                 };
                 ui.label(summary);
                 for n in &rep.notes {
-                    ui.small(n);
+                    ui.small(localize_trim_note(n, self.config.language));
                 }
             });
         }
@@ -1701,14 +1746,27 @@ impl UueiPulseApp {
         }
 
         ui.add_space(10.0);
-        if ui.button(s.btn_save_policy).clicked() {
-            let trimmed_w2 = self.winapp2_path_input.trim();
-            self.config.cleanup.winapp2_path = if trimmed_w2.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed_w2))
-            };
-            self.persist_config(true);
+        let is_fail_closed = self
+            .status
+            .as_ref()
+            .is_some_and(|st| st.safe_read_only_mode);
+        let mut do_recover = false;
+        ui.horizontal(|ui| {
+            if ui.button(s.btn_save_policy).clicked() {
+                let trimmed_w2 = self.winapp2_path_input.trim();
+                self.config.cleanup.winapp2_path = if trimmed_w2.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed_w2))
+                };
+                self.persist_config(true);
+            }
+            if is_fail_closed && ui.button(s.btn_recover_fail_closed).clicked() {
+                do_recover = true;
+            }
+        });
+        if do_recover {
+            self.recover_from_fail_closed();
         }
     }
 }
@@ -1758,6 +1816,24 @@ fn draw_ram_sparkline(ui: &mut egui::Ui, samples: &VecDeque<f32>) {
             egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(52, 211, 153)),
         ));
     }
+}
+
+fn localize_trim_note(note: &str, lang: Language) -> String {
+    if lang == Language::EnUs {
+        return note.to_string();
+    }
+    if note.starts_with("Portable non-elevated mode:") {
+        return "便携非提权模式：仅修剪用户态后台进程工作集（清理系统待机页需要管理员或 UueiPulseService 服务权限）。".to_string();
+    }
+    if let Some(rest) = note.strip_prefix("System standby purge skipped: ") {
+        return format!("已跳过系统待机页清理：{rest}");
+    }
+    if let Some(rest) = note.strip_prefix("Dry-run preview: would trim ") {
+        if let Some(count_str) = rest.strip_suffix(" eligible processes.") {
+            return format!("预演结果：将温和修剪 {count_str} 个符合条件的后台进程工作集。");
+        }
+    }
+    note.to_string()
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {

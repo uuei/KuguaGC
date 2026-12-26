@@ -113,6 +113,11 @@ pub struct Strings {
     pub msg_eco_disabled: &'static str,
     pub msg_frozen: &'static str,
     pub msg_thawed: &'static str,
+    pub btn_recover_fail_closed: &'static str,
+    pub msg_recover_fail_closed_ok: &'static str,
+    pub lbl_mode_service: &'static str,
+    pub lbl_mode_portable: &'static str,
+    pub lbl_mode_standalone: &'static str,
 }
 
 pub const ZH_CN: Strings = Strings {
@@ -223,6 +228,11 @@ pub const ZH_CN: Strings = Strings {
     msg_eco_disabled: "已关闭自动能效模式并恢复全部托管进程。",
     msg_frozen: "已冰冻挂起进程：",
     msg_thawed: "已唤醒恢复进程：",
+    btn_recover_fail_closed: "重置并恢复安全模式",
+    msg_recover_fail_closed_ok: "已解除安全熔断并恢复默认安全策略。",
+    lbl_mode_service: "服务模式",
+    lbl_mode_portable: "便携模式",
+    lbl_mode_standalone: "独立模式",
 };
 
 pub const EN_US: Strings = Strings {
@@ -331,6 +341,11 @@ pub const EN_US: Strings = Strings {
     msg_eco_disabled: "Auto EcoQoS disabled; restored tracked processes.",
     msg_frozen: "Frozen process:",
     msg_thawed: "Resumed process:",
+    btn_recover_fail_closed: "Reset & Recover Safe Mode",
+    msg_recover_fail_closed_ok: "Fail-Closed Safe Mode cleared; default safe policy restored.",
+    lbl_mode_service: "Service",
+    lbl_mode_portable: "Portable",
+    lbl_mode_standalone: "Standalone",
 };
 
 pub fn strings(lang: Language) -> &'static Strings {

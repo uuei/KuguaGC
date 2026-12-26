@@ -450,6 +450,12 @@ pub trait SystemHal: Send + Sync {
     fn run_storage_sense_handler(&self, handler_id: &str) -> anyhow::Result<u64>;
 
     fn query_total_gpu_vram_used(&self) -> u64;
+
+    /// Verifies (and enforces on Windows) that the Service Mode data directory (`%ProgramData%\UueiPulse`)
+    /// is non-reparse, owned by SYSTEM/Administrators, and protected by a SY/BA-only DACL.
+    fn ensure_secure_service_data_dir(&self, _dir: &Path) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {

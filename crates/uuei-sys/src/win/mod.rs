@@ -124,4 +124,8 @@ impl SystemHal for WindowsSystemHal {
     fn query_total_gpu_vram_used(&self) -> u64 {
         gpu::query_total_vram_used()
     }
+
+    fn ensure_secure_service_data_dir(&self, dir: &Path) -> anyhow::Result<()> {
+        handles::ensure_secure_service_data_dir(dir)
+    }
 }
