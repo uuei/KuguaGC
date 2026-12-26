@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="uueiBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#132238"/>
+    </linearGradient>
+    <linearGradient id="uueiCyan" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="55%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="uueiPulseLine" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#A7F3D0"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <!-- Shielded rounded squircle -->
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#uueiBg)" stroke="#1E3A5F" stroke-width="6"/>
+  <!-- Stylized U emblem representing uuei -->
+  <path d="M 68 62 L 68 142 C 68 182 94 202 128 202 C 162 202 188 182 188 142 L 188 62"
+        fill="none" stroke="url(#uueiCyan)" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Clean pulse ECG waveform cutting across the U -->
+  <polyline points="42,126 88,126 106,88 128,162 150,104 168,126 214,126"
+            fill="none" stroke="url(#uueiPulseLine)" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Micro accent node -->
+  <circle cx="214" cy="126" r="7" fill="#34D399"/>
+</svg>

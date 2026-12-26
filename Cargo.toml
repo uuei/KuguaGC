@@ -1,0 +1,81 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/uuei-sys",
+    "crates/uuei-domain",
+    "crates/uuei-ipc",
+    "crates/uuei-service",
+    "crates/uuei-tray",
+    "crates/uuei-gui",
+    "crates/uuei-cli",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.82"
+authors = ["uuei"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/uuei/UueiPulse"
+
+[workspace.dependencies]
+uuei-sys = { path = "crates/uuei-sys" }
+uuei-domain = { path = "crates/uuei-domain" }
+uuei-ipc = { path = "crates/uuei-ipc" }
+uuei-service = { path = "crates/uuei-service" }
+uuei-tray = { path = "crates/uuei-tray" }
+
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+rayon = "1.10"
+blake3 = "1.5"
+jwalk = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3.14"
+proptest = "1.5"
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+egui = "0.31"
+tray-icon = "0.19"
+muda = "0.15"
+png = "0.17"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_RestartManager",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

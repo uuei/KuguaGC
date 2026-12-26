@@ -1,0 +1,15 @@
+# UueiPulse Threat Model & Safety Invariants
+
+**Author**: `uuei`  
+**Scope**: `UueiPulse.exe`, `UueiPulseService.exe`, `uuei-pulse.exe`, `\\.\pipe\uuei-pulse-ipc`, cleanup rules, and process controls.
+
+## Security Boundaries & Assets
+
+| Boundary / Asset | Threat | Mitigation Enforced in Code |
+| :--- | :--- | :--- |
+| **Named Pipe IPC (`\\.\pipe\uuei-pulse-ipc`)** | Unprivileged malware or low-integrity process sending privileged kill/delete commands to `LocalSystem` service (Local Privilege Escalation). | 1. Pipe created with explicit SDDL DACL restricting access to `SYSTEM (SY)` and `Administrators (BA)` (and explicitly denying Anonymous/Everyone/Low-Integrity).<br>2. Framed JSON protocol with strict size cap (4 MiB), protocol version check, and command-level policy verification inside `uuei-service`.<br>3. Arbitrary file paths from IPC cannot bypass `SafetyValidator` or protected roots. |
+| **Filesystem Deletion & Cleanup** | Path traversal (`..`), NTFS Symlinks / Directory Junctions / Mount Points redirecting deletion into `C:\Windows` or user documents. | 1. Canonical/normalized prefix check rejects drive roots (`C:\`), Windows/Program Files/System32, and protected user asset globs (`.git`, `.ssh`, `memories`, `skills`, `Documents`, `Desktop`).<br>2. Explicit Reparse Point / Symlink check (`FILE_ATTRIBUTE_REPARSE_POINT` / `symlink_metadata`) refuses to traverse or delete junctions/symlinks.<br>3. Recycle Bin (`IFileOperation` / `SHFileOperationW` with `FOF_ALLOWUNDO`) is enforced by default. |
+| **Process Termination / Suspension** | PID reuse race condition causing wrong process termination; suspending critical OS processes (`csrss.exe`, `lsass.exe`, `dwm.exe`) causing BSOD/deadlock. | 1. Triple identity check `(pid, creation_time_100ns, normalized_image_path)` immediately prior to signal/termination.<br>2. Hardcoded immutable protected-process deny-list checked before every trim/throttle/suspend/kill.<br>3. Configurable grace period (default 30s) and graceful close (`WM_CLOSE`) before forced termination. |
+| **Config & Whitelist Integrity** | Corrupted or truncated `uuei-pulse.toml` causing exclusions to silently vanish and automated rules to run unprotected. | **Fail-Closed Policy**: Any parse/IO failure while loading user config or whitelist transitions runtime into `SafeReadOnlyMode`, blocking all automated trimming, throttling, process termination, and disk cleanup until resolved. |
+| **Local MCP Server (`uuei-pulse mcp`)** | Prompt-injected AI client attempting destructive system cleanup or killing user applications via MCP tools. | Default MCP mode is **strictly read-only** (`system_status`, `list_shadow_processes`, `preview_cleanup_plan`). Mutating tools (`trim_memory`, `execute_plan`) are disabled unless explicitly opted in via CLI flag AND still bounded by `SafetyValidator` + dry-run token confirmation. |
+| **Memory Safety / FFI Surface** | Memory corruption or handle leaks from Win32/NT/ETW/MFT FFI. | `#![forbid(unsafe_code)]` enforced on 6 of 7 crates. All `unsafe` isolated to `uuei-sys` with RAII `OwnedHandle` / `ComGuard` / `EtwSessionGuard` wrappers and non-blocking ETW channel dispatch. |

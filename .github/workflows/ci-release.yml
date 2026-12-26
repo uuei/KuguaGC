@@ -1,0 +1,99 @@
+name: UueiPulse CI & Windows Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-test-linux:
+    name: Format, Clippy & Safety Tests (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Install MinGW cross-compiler
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+      - name: Verify formatting
+        run: cargo fmt --all --check
+      - name: Verify Clippy (Linux)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Verify Clippy (Windows GNU cross-check)
+        run: cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings
+      - name: Run full workspace tests & proptest
+        run: cargo test --workspace
+      - name: Enforce #![forbid(unsafe_code)] on every crate root outside uuei-sys
+        run: |
+          for crate in uuei-domain uuei-ipc uuei-service uuei-tray uuei-gui uuei-cli; do
+            for entry in "crates/$crate/src/lib.rs" "crates/$crate/src/main.rs"; do
+              if [ -f "$entry" ]; then
+                head -n 5 "$entry" | grep -q '#!\[forbid(unsafe_code)\]' || { echo "Missing #![forbid(unsafe_code)] at top of $entry"; exit 1; }
+              fi
+            done
+          done
+
+  build-and-package-windows:
+    name: Native Windows MSVC Build, Tests & Packaging
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Extract workspace version
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          echo "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+      - name: Clippy (Windows MSVC)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Windows unit & safety integration tests
+        run: cargo test --workspace
+      - name: Build release binaries (MSVC x64)
+        run: cargo build --workspace --release --target x86_64-pc-windows-msvc
+      - name: Package Portable ZIP + SHA256
+        shell: pwsh
+        run: .\packaging\windows\build-portable.ps1 -TargetDir target\x86_64-pc-windows-msvc\release -Version "${{ steps.meta.outputs.version }}"
+      - name: Build NSIS Setup EXE + SHA256
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          makensis "/DTARGET_DIR=..\..\target\x86_64-pc-windows-msvc\release" "/DVERSION=$ver" packaging\windows\UueiPulse.nsi
+          $exe = "dist\UueiPulse-$ver-x64-setup.exe"
+          $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  $(Split-Path $exe -Leaf)`n" | Out-File -Encoding ascii -NoNewline "$exe.sha256"
+      - name: Build MSI Installer (WiX v4) + SHA256
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+            dotnet tool install --global wix
+          }
+          Push-Location packaging\windows
+          try {
+            wix build UueiPulse.wxs -d "Version=$ver" -o "..\..\dist\UueiPulse-$ver-x64.msi"
+          } finally {
+            Pop-Location
+          }
+          $msi = "dist\UueiPulse-$ver-x64.msi"
+          $h = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  $(Split-Path $msi -Leaf)`n" | Out-File -Encoding ascii -NoNewline "$msi.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UueiPulse-windows-x64
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.exe
+            dist/*.sha256

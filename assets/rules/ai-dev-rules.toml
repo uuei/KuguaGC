@@ -1,0 +1,268 @@
+# UueiPulse Built-in AI, Developer & Shadow Process Rule Pack
+# Copyright (c) 2026 uuei — MIT OR Apache-2.0
+# Risk levels: "safe" (auto-selectable, rebuildable), "review" (explicit confirmation), "protected" (hard block)
+
+schema_version = 1
+
+[protected_assets]
+# Hard-protected paths and patterns that UueiPulse will NEVER auto-clean.
+path_globs = [
+    "**/.git/**",
+    "**/.ssh/**",
+    "**/.gnupg/**",
+    "**/memories/**",
+    "**/skills/**",
+    "**/prompts/**",
+    "**/*.sqlite-wal",
+    "**/*.sqlite-shm",
+    "%USERPROFILE%\\Documents\\**",
+    "%USERPROFILE%\\Desktop\\**",
+    "%USERPROFILE%\\.claude\\CLAUDE.md",
+    "%USERPROFILE%\\.claude\\settings.json",
+    "%USERPROFILE%\\.cursor\\rules\\**",
+    "%USERPROFILE%\\.gemini\\**\\memory*",
+]
+
+[protected_processes]
+# System-critical processes that must NEVER be trimmed, throttled, suspended, or terminated.
+names = [
+    "system",
+    "idle",
+    "registry",
+    "smss.exe",
+    "csrss.exe",
+    "wininit.exe",
+    "winlogon.exe",
+    "services.exe",
+    "lsass.exe",
+    "lsaiso.exe",
+    "svchost.exe",
+    "dwm.exe",
+    "explorer.exe",
+    "fontdrvhost.exe",
+    "memory compression",
+    "msmpeng.exe",
+    "nissrv.exe",
+    "securityhealthservice.exe",
+    "audiodg.exe",
+    "conhost.exe",
+    "ctfmon.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "uueipulse.exe",
+    "uueipulseservice.exe",
+    "uuei-pulse.exe",
+]
+
+# ---------- AI & Developer Disk Cleanup Rules ----------
+
+[[disk_rules]]
+id = "ai.huggingface.cache"
+category = "ai_cache"
+name_en = "HuggingFace Hub Model & Dataset Cache"
+name_zh = "HuggingFace 模型与数据集缓存"
+description_en = "Cached model blobs and hub downloads under ~/.cache/huggingface. Models can be re-downloaded if needed."
+description_zh = "HuggingFace 下载的模型权重与数据集缓存，删除后可按需重新拉取。"
+risk = "review"
+min_idle_days = 14
+paths = [
+    "%USERPROFILE%\\.cache\\huggingface\\hub",
+    "%HF_HOME%\\hub",
+]
+exclude_globs = ["**/token"]
+
+[[disk_rules]]
+id = "ai.ollama.models"
+category = "ai_model"
+name_en = "Ollama Local Models (Idle > 30 Days)"
+name_zh = "Ollama 闲置本地模型（超过 30 天未使用）"
+description_en = "Only flags Ollama model blobs unused for 30+ days. Never preselected automatically."
+description_zh = "仅提示超过 30 天未访问的本地大模型文件，默认不勾选，需人工确认。"
+risk = "review"
+min_idle_days = 30
+paths = [
+    "%USERPROFILE%\\.ollama\\models\\blobs",
+    "%OLLAMA_MODELS%\\blobs",
+]
+
+[[disk_rules]]
+id = "ai.lmstudio.cache"
+category = "ai_cache"
+name_en = "LM Studio Temporary & Cache Files"
+name_zh = "LM Studio 临时与界面缓存"
+description_en = "Electron GPU/HTTP cache and temporary downloads for LM Studio (excludes saved models)."
+description_zh = "清理 LM Studio 界面与下载缓存，保留已保存的模型本体。"
+risk = "safe"
+min_idle_days = 0
+paths = [
+    "%APPDATA%\\LM Studio\\Cache",
+    "%APPDATA%\\LM Studio\\Code Cache",
+    "%APPDATA%\\LM Studio\\GPUCache",
+    "%APPDATA%\\LM Studio\\logs",
+]
+
+[[disk_rules]]
+id = "ai.pytorch_cuda.cache"
+category = "ai_cache"
+name_en = "PyTorch, Triton & CUDA Kernel Cache"
+name_zh = "PyTorch / Triton / CUDA 编译缓存"
+description_en = "Rebuildable torch hub, Triton JIT, and NVIDIA compute caches."
+description_zh = "可自动重建的 PyTorch、Triton 与 NVIDIA CUDA 编译缓存。"
+risk = "safe"
+min_idle_days = 3
+paths = [
+    "%USERPROFILE%\\.cache\\torch",
+    "%USERPROFILE%\\.triton\\cache",
+    "%LOCALAPPDATA%\\NVIDIA\\DXCache",
+    "%LOCALAPPDATA%\\NVIDIA\\GLCache",
+    "%APPDATA%\\NVIDIA\\ComputeCache",
+]
+
+[[disk_rules]]
+id = "ai.cursor.cache"
+category = "ai_ide"
+name_en = "Cursor IDE Caches & Logs"
+name_zh = "Cursor IDE 缓存与旧日志"
+description_en = "Clears GPU/Code/CachedData caches and old logs while preserving user settings, rules, and chat history."
+description_zh = "清理 Cursor 渲染与代码缓存及过期日志，完整保留规则、配置与对话记录。"
+risk = "safe"
+min_idle_days = 1
+paths = [
+    "%APPDATA%\\Cursor\\Cache",
+    "%APPDATA%\\Cursor\\CachedData",
+    "%APPDATA%\\Cursor\\CachedExtensionVSIXs",
+    "%APPDATA%\\Cursor\\Code Cache",
+    "%APPDATA%\\Cursor\\GPUCache",
+    "%APPDATA%\\Cursor\\logs",
+]
+
+[[disk_rules]]
+id = "ai.claude.cache"
+category = "ai_ide"
+name_en = "Claude Desktop & Claude Code Caches"
+name_zh = "Claude Desktop / Claude Code 缓存与调试日志"
+description_en = "Clears temporary Electron caches and debug logs; preserves settings, skills, and memories."
+description_zh = "清理 Claude 临时缓存与调试日志，严格保护配置、Skills 与记忆资产。"
+risk = "safe"
+min_idle_days = 1
+paths = [
+    "%APPDATA%\\Claude\\Cache",
+    "%APPDATA%\\Claude\\Code Cache",
+    "%APPDATA%\\Claude\\GPUCache",
+    "%APPDATA%\\Claude\\logs",
+    "%USERPROFILE%\\.claude\\debug",
+]
+
+[[disk_rules]]
+id = "ai.antigravity.cache"
+category = "ai_ide"
+name_en = "Antigravity & VS Code Caches"
+name_zh = "Antigravity 与 VS Code 缓存日志"
+description_en = "Rebuildable IDE caches, extension VSIX downloads, and rotated logs."
+description_zh = "可重建的 IDE 缓存、插件安装包缓存与旧日志，不影响扩展与配置。"
+risk = "safe"
+min_idle_days = 1
+paths = [
+    "%APPDATA%\\Code\\Cache",
+    "%APPDATA%\\Code\\CachedData",
+    "%APPDATA%\\Code\\Code Cache",
+    "%APPDATA%\\Code\\GPUCache",
+    "%APPDATA%\\Code\\logs",
+    "%APPDATA%\\Antigravity\\Cache",
+    "%APPDATA%\\Antigravity\\Code Cache",
+    "%APPDATA%\\Antigravity\\GPUCache",
+    "%APPDATA%\\Antigravity\\logs",
+]
+
+[[disk_rules]]
+id = "dev.pkg.caches"
+category = "dev_cache"
+name_en = "Package Manager Caches (npm / pnpm / uv / pip / cargo)"
+name_zh = "开发包管理器缓存（npm / pnpm / uv / pip / cargo）"
+description_en = "Download archives that package managers automatically re-fetch when needed."
+description_zh = "各类包管理器下载归档缓存，清理后需要时会自动重新下载。"
+risk = "safe"
+min_idle_days = 3
+paths = [
+    "%LOCALAPPDATA%\\npm-cache",
+    "%APPDATA%\\npm-cache",
+    "%LOCALAPPDATA%\\pip\\Cache",
+    "%LOCALAPPDATA%\\uv\\cache",
+    "%USERPROFILE%\\.cargo\\registry\\cache",
+    "%USERPROFILE%\\.gradle\\caches",
+    "%USERPROFILE%\\.nuget\\packages",
+]
+
+[[disk_rules]]
+id = "dev.project.artifacts"
+category = "dev_artifacts"
+name_en = "Dormant Project Build Artifacts (target / node_modules / .venv)"
+name_zh = "沉睡项目构建产物（target / node_modules / .venv）"
+description_en = "Build and dependency folders in projects untouched for 14+ days (checked for dirty git state)."
+description_zh = "超过 14 天未修改项目的构建与依赖目录，清理前自动检查 Git 状态。"
+risk = "review"
+min_idle_days = 14
+project_markers = ["Cargo.toml", "package.json", "pyproject.toml", "requirements.txt", "pom.xml", "build.gradle"]
+artifact_dirs = ["target", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "dist", "build", ".next", ".turbo"]
+
+[[disk_rules]]
+id = "sys.windows.temp"
+category = "system_temp"
+name_en = "Windows User & System Temporary Files"
+name_zh = "Windows 临时文件与崩溃报告"
+description_en = "Safe temporary files older than 24 hours and Windows Error Reporting archives."
+description_zh = "超过 24 小时的系统与用户临时文件、错误报告归档。"
+risk = "safe"
+min_idle_days = 1
+paths = [
+    "%TEMP%",
+    "%LOCALAPPDATA%\\Temp",
+    "%LOCALAPPDATA%\\CrashDumps",
+    "%ProgramData%\\Microsoft\\Windows\\WER\\ReportArchive",
+    "%ProgramData%\\Microsoft\\Windows\\WER\\ReportQueue",
+]
+
+# Note: WSL2 & Docker `.vhdx` virtual disks are NEVER listed as deletable disk_rules.
+# They are inspected strictly by the read-only `scan_wsl_vhdx()` compaction advisor.
+
+# ---------- AI Shadow & Orphan Process Signatures ----------
+
+[[shadow_signatures]]
+id = "ai.mcp.stdio"
+label_en = "Orphaned MCP stdio Server"
+label_zh = "孤儿 MCP 协议服务进程"
+process_names = ["node.exe", "python.exe", "python3.exe", "uv.exe", "uvx.exe", "bun.exe", "deno.exe", "npx.cmd"]
+cmdline_keywords = ["mcp", "modelcontextprotocol", "fastmcp", "mcp-server", "@modelcontextprotocol", "stdio"]
+parent_ai_hosts = ["cursor.exe", "claude.exe", "code.exe", "windsurf.exe", "antigravity.exe", "chatgpt.exe", "codex.exe", "wt.exe", "powershell.exe", "pwsh.exe"]
+grace_seconds = 30
+weight = 35
+
+[[shadow_signatures]]
+id = "ai.agent.headless_browser"
+label_en = "Orphaned AI Headless Browser (Playwright / Puppeteer / Chrome)"
+label_zh = "AI 遗留无头浏览器进程（Playwright / Chrome）"
+process_names = ["chrome.exe", "msedge.exe", "chromium.exe", "headless_shell.exe", "playwright.exe", "node.exe"]
+cmdline_keywords = ["--headless", "--remote-debugging-port", "playwright", "puppeteer", "chrome-for-testing", "mcp-playwright"]
+parent_ai_hosts = ["cursor.exe", "claude.exe", "code.exe", "antigravity.exe", "node.exe", "python.exe"]
+grace_seconds = 30
+weight = 30
+
+[[shadow_signatures]]
+id = "ai.coding.agent_child"
+label_en = "Orphaned AI Coding Agent Session / Dev Server"
+label_zh = "AI 编程代理遗留会话或开发服务"
+process_names = ["node.exe", "python.exe", "claude.exe", "codex.exe", "aider.exe", "uv.exe", "tsx.exe", "vite.exe"]
+cmdline_keywords = ["claude-code", "@anthropic-ai/claude-code", "codex", "cursor-agent", "opencode", "aider", "goose"]
+parent_ai_hosts = ["cursor.exe", "code.exe", "wt.exe", "windowsterminal.exe", "conhost.exe", "powershell.exe", "pwsh.exe", "antigravity.exe"]
+grace_seconds = 45
+weight = 30
+
+[[shadow_signatures]]
+id = "ai.local_llm.idle"
+label_en = "Idle Local LLM / VRAM Holder (Ollama / llama.cpp / ComfyUI)"
+label_zh = "长时间闲置的本地模型推理/显存占用进程"
+process_names = ["ollama_llama_server.exe", "llama-server.exe", "llama-cli.exe", "python.exe", "lm-studio.exe"]
+cmdline_keywords = ["ollama", "llama-server", "comfyui", "vllm", "text-generation", "gguf", "transformers"]
+parent_ai_hosts = ["ollama.exe", "lm studio.exe", "powershell.exe", "pwsh.exe", "cmd.exe"]
+grace_seconds = 120
+weight = 25

@@ -1,0 +1,28 @@
+[package]
+name = "uuei-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI (uuei-pulse) and policy-gated local stdio MCP server for UueiPulse."
+
+[[bin]]
+name = "uuei-pulse"
+path = "src/main.rs"
+
+[dependencies]
+uuei-domain.workspace = true
+uuei-sys.workspace = true
+uuei-ipc.workspace = true
+uuei-service.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

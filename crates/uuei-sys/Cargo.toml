@@ -1,0 +1,21 @@
+[package]
+name = "uuei-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sole unsafe crate in UueiPulse: RAII-safe Win32, NT, COM, ETW, NTFS MFT, NVML, Restart Manager, and Named Pipe ACL bindings."
+
+[dependencies]
+uuei-domain.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
