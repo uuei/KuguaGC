@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/uuei-pulse.png" alt="UueiPulse Avatar" width="110" />
+  <img src="assets/kugua-gc.png" alt="KuguaGC Avatar" width="110" />
 </p>
 
-<h1 align="center">UueiPulse（由 uuei 打造）</h1>
+<h1 align="center">KuguaGC（由 uuei 打造）</h1>
 
 <p align="center">
   <b>极致轻量化、安全可回溯的 Rust Windows 后台进程治理、智能内存瘦身与 AI 时代存储清理中枢</b><br/>
@@ -35,22 +35,22 @@
 
 ```powershell
 # 查看系统健康与 AI 影子进程概况
-uuei-pulse status
+kugua-gc status
 
 # 预演温和内存瘦身（不实际修改）
-uuei-pulse mem trim --mode gentle --dry-run
+kugua-gc mem trim --mode gentle --dry-run
 
 # 扫描 AI / MCP 孤儿影子进程
-uuei-pulse shadow scan
+kugua-gc shadow scan
 
 # 扫描 AI 与开发者可清理存储
-uuei-pulse clean scan
+kugua-gc clean scan
 
 # 查明是谁锁住了指定文件
-uuei-pulse disk locks C:\path\to\file.db
+kugua-gc disk locks C:\path\to\file.db
 
 # 启动默认只读的本地 stdio MCP Server（供 AI 工具自查）
-uuei-pulse mcp
+kugua-gc mcp
 ```
 
 ## 许可协议

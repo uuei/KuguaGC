@@ -11,15 +11,15 @@ $ResolvedTarget = if ([System.IO.Path]::IsPathRooted($TargetDir)) {
     Join-Path $RepoRoot $TargetDir
 }
 $DistDir = Join-Path $RepoRoot "dist"
-$StageDir = Join-Path $DistDir "UueiPulse-$Version-portable-x64"
-$ZipPath = Join-Path $DistDir "UueiPulse-$Version-portable-x64.zip"
+$StageDir = Join-Path $DistDir "KuguaGC-$Version-portable-x64"
+$ZipPath = Join-Path $DistDir "KuguaGC-$Version-portable-x64.zip"
 
 if (Test-Path $StageDir) { Remove-Item $StageDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "assets\rules") | Out-Null
 
-Copy-Item (Join-Path $ResolvedTarget "UueiPulse.exe") $StageDir
-Copy-Item (Join-Path $ResolvedTarget "UueiPulseService.exe") $StageDir
-Copy-Item (Join-Path $ResolvedTarget "uuei-pulse.exe") $StageDir
+Copy-Item (Join-Path $ResolvedTarget "KuguaGC.exe") $StageDir
+Copy-Item (Join-Path $ResolvedTarget "KuguaGCService.exe") $StageDir
+Copy-Item (Join-Path $ResolvedTarget "kugua-gc.exe") $StageDir
 foreach ($doc in @("LICENSE-MIT", "LICENSE-APACHE", "README.md", "README.zh-CN.md")) {
     Copy-Item (Join-Path $RepoRoot $doc) $StageDir
 }

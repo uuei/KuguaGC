@@ -223,7 +223,7 @@ export interface SystemStatusSummary {
   foreground_pid?: number | null;
 }
 
-export interface UueiPulseConfig {
+export interface KuguaGcConfig {
   schema_version: number;
   language: Language;
   ui_mode: UiMode;
@@ -301,7 +301,7 @@ export type UpdateStatePayload =
 
 export interface BootstrapPayload {
   status: SystemStatusSummary;
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   drives: DriveInfo[];
   processes: ProcessInfo[];
   shadows: ShadowProcessFinding[];

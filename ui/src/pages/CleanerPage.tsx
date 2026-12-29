@@ -27,7 +27,7 @@ import type {
   ScanProgress,
   StorageSenseItem,
   UiTheme,
-  UueiPulseConfig,
+  KuguaGcConfig,
   WslVhdxInfo,
 } from '../types/api';
 
@@ -59,7 +59,7 @@ export function CleanerPage({
   onRunStorageSense,
   onCopied,
 }: {
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   candidates: CleanupCandidate[];
   wslVhdx: WslVhdxInfo[];
   storageSense: StorageSenseItem[];

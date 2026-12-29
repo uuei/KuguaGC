@@ -28,7 +28,7 @@ import type {
   ScanIntensity,
   ScanProgress,
   UiTheme,
-  UueiPulseConfig,
+  KuguaGcConfig,
 } from '../types/api';
 
 type UtilityTab = 'dedup' | 'locks' | 'sqlite';
@@ -85,7 +85,7 @@ export function DiskMapPage({
   onCopied,
   onNotify,
 }: {
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   drives: DriveInfo[];
   treemap: DiskTreemapNode | null;
   duplicates: DuplicateGroup[];

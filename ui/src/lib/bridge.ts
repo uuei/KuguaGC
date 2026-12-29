@@ -17,7 +17,7 @@ import type {
   StorageSenseItem,
   SystemStatusSummary,
   UpdateStatePayload,
-  UueiPulseConfig,
+  KuguaGcConfig,
   WslVhdxInfo,
 } from '../types/api';
 
@@ -26,8 +26,8 @@ declare global {
     ipc?: {
       postMessage: (msg: string) => void;
     };
-    __uueiReply?: (msg: { id: number; ok: boolean; data?: unknown; error?: string }) => void;
-    __uueiEvent?: (msg: { event: string; payload: unknown }) => void;
+    __kuguaReply?: (msg: { id: number; ok: boolean; data?: unknown; error?: string }) => void;
+    __kuguaEvent?: (msg: { event: string; payload: unknown }) => void;
   }
 }
 
@@ -65,13 +65,13 @@ function emitEvent(event: string, payload: unknown) {
     try {
       fn(payload);
     } catch (err) {
-      console.error('[UueiPulse bridge listener error]', err);
+      console.error('[KuguaGC bridge listener error]', err);
     }
   }
 }
 
 if (typeof window !== 'undefined') {
-  window.__uueiReply = (msg) => {
+  window.__kuguaReply = (msg) => {
     const entry = pending.get(msg.id);
     if (!entry) return;
     window.clearTimeout(entry.timer);
@@ -83,7 +83,7 @@ if (typeof window !== 'undefined') {
     }
   };
 
-  window.__uueiEvent = (msg) => {
+  window.__kuguaEvent = (msg) => {
     emitEvent(msg.event, msg.payload);
   };
 }
@@ -162,9 +162,9 @@ export const backend = {
       drives: DriveInfo[];
     }>('refresh_telemetry'),
   getAuditLogs: (limit = 120) => rpc<AuditRecord[]>('get_audit_logs', { limit }),
-  updateConfig: (config: UueiPulseConfig) => rpc<UueiPulseConfig>('update_config', { config }),
-  recoverFailClosed: (config: UueiPulseConfig) =>
-    rpc<UueiPulseConfig>('recover_fail_closed', { config }),
+  updateConfig: (config: KuguaGcConfig) => rpc<KuguaGcConfig>('update_config', { config }),
+  recoverFailClosed: (config: KuguaGcConfig) =>
+    rpc<KuguaGcConfig>('recover_fail_closed', { config }),
   trimMemory: (mode: MemoryTrimMode, dry_run: boolean) =>
     rpc<MemoryTrimReport>('trim_memory', { mode, dry_run }),
   trimSingleProcess: (identity: ProcessIdentity, process_name: string) =>

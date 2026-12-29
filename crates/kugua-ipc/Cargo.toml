@@ -1,0 +1,16 @@
+[package]
+name = "kugua-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed Named Pipe IPC protocol and ACL-verified client/server transport for KuguaGC."
+
+[dependencies]
+kugua-domain.workspace = true
+kugua-sys.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true

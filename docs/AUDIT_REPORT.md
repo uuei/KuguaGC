@@ -1,6 +1,6 @@
-# UueiPulse v1.0.0 — Multi-Agent Security, Win32 & QA Audit Report
+# KuguaGC v1.0.0 — Multi-Agent Security, Win32 & QA Audit Report
 
-- **Product**: `UueiPulse` by `uuei` (`uuei/UueiPulse`)
+- **Product**: `KuguaGC` by `uuei` (`uuei/KuguaGC`)
 - **Version**: `1.0.0`
 - **License**: Dual `MIT OR Apache-2.0`
 - **Audit Methodology**: 3-round independent multi-agent specialist review swarm covering:
@@ -24,11 +24,11 @@
 
 ## Hard Architecture & Safety Invariants Verified
 
-1. **Strict `unsafe` Isolation**: `crates/uuei-sys` is the **sole** crate permitted to contain `unsafe` Win32/NT/COM/ETW/MFT/NVML FFI code. All 6 other workspace crates (`uuei-domain`, `uuei-ipc`, `uuei-service`, `uuei-tray`, `uuei-gui`, `uuei-cli`) enforce `#![forbid(unsafe_code)]` at line 1 of every `lib.rs` and `main.rs`.
+1. **Strict `unsafe` Isolation**: `crates/kugua-sys` is the **sole** crate permitted to contain `unsafe` Win32/NT/COM/ETW/MFT/NVML FFI code. All 6 other workspace crates (`kugua-domain`, `kugua-ipc`, `kugua-service`, `kugua-tray`, `kugua-gui`, `kugua-cli`) enforce `#![forbid(unsafe_code)]` at line 1 of every `lib.rs` and `main.rs`.
 2. **Absolute Safety Five Iron Laws**:
    - **Read-Only `ExecutionPlan` + Independent `SafetyValidator`**: Every mutation passes through `SafetyValidator::validate_plan` with full `Dry-Run` support.
-   - **Recycle-Bin-First + Anti-Escape Defense**: Default deletion uses Windows `IFileOperation` (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE`); permanent fallback uses iterative handle-pinned `SetFileInformationByHandle(FileDispositionInfo)` on `FILE_FLAG_OPEN_REPARSE_POINT` handles; canonicalized via `GetFinalPathNameByHandleW`; default-denies `C:\Windows`, `C:\ProgramData`, `C:\ProgramData\UueiPulse`, user profile roots (`X:\Users\<name>`), `%TEMP%` root dirs, `.git`/`.ssh`/`.gnupg`/`CLAUDE.md`/`memories`/`skills`/`prompts` ancestors, and `.vhdx` virtual disks.
-   - **Fail-Closed Whitelist & Config**: Corrupt, 0-byte, unknown-field (`#[serde(deny_unknown_fields)]`), or untrusted-directory configs immediately lock the runtime into read-only Safe Mode; `UpdateConfig` is refused until explicit elevated `RecoverFromFailClosed` re-verifies `%ProgramData%\UueiPulse` ownership/DACL and writes a valid config atomically.
+   - **Recycle-Bin-First + Anti-Escape Defense**: Default deletion uses Windows `IFileOperation` (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE`); permanent fallback uses iterative handle-pinned `SetFileInformationByHandle(FileDispositionInfo)` on `FILE_FLAG_OPEN_REPARSE_POINT` handles; canonicalized via `GetFinalPathNameByHandleW`; default-denies `C:\Windows`, `C:\ProgramData`, `C:\ProgramData\KuguaGC`, user profile roots (`X:\Users\<name>`), `%TEMP%` root dirs, `.git`/`.ssh`/`.gnupg`/`CLAUDE.md`/`memories`/`skills`/`prompts` ancestors, and `.vhdx` virtual disks.
+   - **Fail-Closed Whitelist & Config**: Corrupt, 0-byte, unknown-field (`#[serde(deny_unknown_fields)]`), or untrusted-directory configs immediately lock the runtime into read-only Safe Mode; `UpdateConfig` is refused until explicit elevated `RecoverFromFailClosed` re-verifies `%ProgramData%\KuguaGC` ownership/DACL and writes a valid config atomically.
    - **Triple Process Identity Verification `(PID, CreationTime, ImagePath)`**: Defeats PID-reuse races and spoofed process names; blocks self-targeting and foreground freezing/throttling.
    - **Crash-Safe `operations.jsonl` Audit Trail + Suspended Crash Recovery**: Thread-safe, symlink-rejecting, `sync_data()`-flushed, auto-rotating journal tolerant of mid-file power-loss corruption; `suspended_recovery.json` auto-resumes stranded frozen processes even after `panic = "abort"`.
 3. **Dual-Target Zero-Warning Verification**:
@@ -48,10 +48,10 @@
   - Enforced strict path syntax validation (rejecting `..`, `.`, trailing Win32 dots/spaces, NUL, wildcards, UNC `\\`, device namespaces `\\?\`/`\\.\`, ancestor reparse points, and ancestor of user-excluded paths).
   - Hardened MCP stdio server: strict read-only default (`--allow-mutations` required for any mutation), strict boolean `dry_run` parsing, UNC path rejection, JSON-RPC `id: null` compliance, and command-line secret redaction.
 - **Win32 & Concurrency**:
-  - Added `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and hardened SDDL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)`) on `\\.\pipe\uuei-pulse-ipc`.
+  - Added `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and hardened SDDL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)S:(ML;;NW;;;ME)`) on `\\.\pipe\kugua-gc-ipc`.
   - Fixed ETW event buffer alignment (`Vec<u64>`), v2/v3 `ProcessStart`/`ProcessStop` parsing, and deterministic `CloseTrace`/`ControlTraceW(STOP)` shutdown join.
   - Replaced recursive `$MFT` treemap building with an iterative traversal supporting 4Kn sectors and fragmented `$MFT` Record 0 data runs (`DATA` attribute non-resident runs).
-  - Added Session 0 UI context heartbeat (`ReportUiContext`) so `UueiPulseService` never throttles active foreground apps when `GetForegroundWindow()` returns `NULL` in Session 0.
+  - Added Session 0 UI context heartbeat (`ReportUiContext`) so `KuguaGCService` never throttles active foreground apps when `GetForegroundWindow()` returns `NULL` in Session 0.
   - Enforced strict lock ordering invariant (`self.state` and `self.eco_tracker` are never held simultaneously).
   - Moved heavy GUI disk scans/plans onto a dedicated background worker thread and Condvar-paced background governor thread; added lazy `%WINDIR%\Fonts` CJK font loading.
 
@@ -62,7 +62,7 @@
   - Implemented client-side `verify_pipe_server_identity` (`GetNamedPipeServerProcessId`) and pre-accept pipe instance replenishment.
 - **R2-C2 (8.3 Short Names, `subst`, OS/Profile/Repo Ancestor Wipe)**:
   - Implemented `SystemHal::canonicalize_final_path` (`FILE_FLAG_OPEN_REPARSE_POINT` + `GetFinalPathNameByHandleW`) and re-validated canonical targets inside `SafetyValidator`.
-  - Switched `C:\Windows` and `C:\ProgramData` to **default-deny** with a narrow explicit allowlist of benign cache leaves; hard-blocked `*/programdata/uueipulse*`, `X:\Users\<name>` profile roots, `%TEMP%` roots, and any directory containing `.git`, `.ssh`, `.gnupg`, `CLAUDE.md`, `Documents`, `Desktop`, `memories`, `skills`, or `prompts`.
+  - Switched `C:\Windows` and `C:\ProgramData` to **default-deny** with a narrow explicit allowlist of benign cache leaves; hard-blocked `*/programdata/kuguagc*`, `X:\Users\<name>` profile roots, `%TEMP%` roots, and any directory containing `.git`, `.ssh`, `.gnupg`, `CLAUDE.md`, `Documents`, `Desktop`, `memories`, `skills`, or `prompts`.
 - **R2-H1..H4 & Win32 HIGH-1..3 / MEDIUM-1..4**:
   - **IPC Concurrency & Timeouts**: Added per-command timeouts (`10s` / `30s` / `300s`), total `Instant` frame deadlines, bounded 8-worker concurrent IPC pool cleanly joined before service shutdown, and `OverlappedCancelGuard` RAII cancellation preventing `OVERLAPPED` stack UAF on any wait/error exit path.
   - **Plan & Config Integrity**: Blocked `UpdateConfig` during Fail-Closed (`FAIL_CLOSED_RECOVERY_REQUIRED` -> requires explicit `RecoverFromFailClosed`); verified `TerminateShadowProcess` targets against live `scan_shadow_processes`; required server-recorded tracker state for `EcoQoSAction::Restore` and `ResumeProcess`.

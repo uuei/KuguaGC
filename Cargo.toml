@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/uuei-sys",
-    "crates/uuei-domain",
-    "crates/uuei-ipc",
-    "crates/uuei-service",
-    "crates/uuei-tray",
-    "crates/uuei-gui",
-    "crates/uuei-cli",
+    "crates/kugua-sys",
+    "crates/kugua-domain",
+    "crates/kugua-ipc",
+    "crates/kugua-service",
+    "crates/kugua-tray",
+    "crates/kugua-gui",
+    "crates/kugua-cli",
 ]
 
 [workspace.package]
@@ -16,14 +16,14 @@ edition = "2021"
 rust-version = "1.82"
 authors = ["uuei"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/uuei/UueiPulse"
+repository = "https://github.com/uuei/KuguaGC"
 
 [workspace.dependencies]
-uuei-sys = { path = "crates/uuei-sys" }
-uuei-domain = { path = "crates/uuei-domain" }
-uuei-ipc = { path = "crates/uuei-ipc" }
-uuei-service = { path = "crates/uuei-service" }
-uuei-tray = { path = "crates/uuei-tray" }
+kugua-sys = { path = "crates/kugua-sys" }
+kugua-domain = { path = "crates/kugua-domain" }
+kugua-ipc = { path = "crates/kugua-ipc" }
+kugua-service = { path = "crates/kugua-service" }
+kugua-tray = { path = "crates/kugua-tray" }
 
 anyhow = "1.0"
 thiserror = "2.0"

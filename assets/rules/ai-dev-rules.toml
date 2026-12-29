@@ -1,11 +1,11 @@
-# UueiPulse Built-in AI, Developer & Shadow Process Rule Pack
+# KuguaGC Built-in AI, Developer & Shadow Process Rule Pack
 # Copyright (c) 2026 uuei — MIT OR Apache-2.0
 # Risk levels: "safe" (auto-selectable, rebuildable), "review" (explicit confirmation), "protected" (hard block)
 
 schema_version = 1
 
 [protected_assets]
-# Hard-protected paths and patterns that UueiPulse will NEVER auto-clean.
+# Hard-protected paths and patterns that KuguaGC will NEVER auto-clean.
 path_globs = [
     "**/.git/**",
     "**/.ssh/**",
@@ -49,9 +49,9 @@ names = [
     "ctfmon.exe",
     "sihost.exe",
     "taskhostw.exe",
-    "uueipulse.exe",
-    "uueipulseservice.exe",
-    "uuei-pulse.exe",
+    "kuguagc.exe",
+    "kuguagcservice.exe",
+    "kugua-gc.exe",
 ]
 
 # ---------- AI & Developer Disk Cleanup Rules ----------

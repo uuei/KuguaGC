@@ -47,7 +47,7 @@ import type {
   StorageSenseItem,
   SystemStatusSummary,
   UpdateStatePayload,
-  UueiPulseConfig,
+  KuguaGcConfig,
   WslVhdxInfo,
 } from './types/api';
 
@@ -81,7 +81,7 @@ const NAV_ITEMS: Array<{ id: NavTab; icon: typeof LayoutDashboard }> = [
 
 export default function App() {
   const [status, setStatus] = useState<SystemStatusSummary | null>(null);
-  const [config, setConfig] = useState<UueiPulseConfig | null>(null);
+  const [config, setConfig] = useState<KuguaGcConfig | null>(null);
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [processes, setProcesses] = useState<ProcessInfo[]>([]);
   const [shadows, setShadows] = useState<ShadowProcessFinding[]>([]);
@@ -263,7 +263,7 @@ export default function App() {
   }, [config?.theme, config?.glass_mode, config?.bezier_easing]);
 
   const saveConfig = useCallback(
-    async (next: UueiPulseConfig, silent = false) => {
+    async (next: KuguaGcConfig, silent = false) => {
       try {
         const saved = await backend.updateConfig(next);
         setConfig(saved);
@@ -278,7 +278,7 @@ export default function App() {
   );
 
   const patchConfig = useCallback(
-    async (updater: (prev: UueiPulseConfig) => UueiPulseConfig, silent = false) => {
+    async (updater: (prev: KuguaGcConfig) => KuguaGcConfig, silent = false) => {
       if (!config) return;
       const next = updater(config);
       setConfig(next);
@@ -387,7 +387,7 @@ export default function App() {
       <div className="w-full h-full flex items-center justify-center p-6 bg-[#EBF2FC] text-slate-900">
         <div className="liquid-glass p-6 max-w-md space-y-3 text-center">
           <AlertTriangle size={28} className="mx-auto text-rose-500" />
-          <div className="font-bold text-base">无法连接 UueiPulse Rust 内核</div>
+          <div className="font-bold text-base">无法连接 KuguaGC Rust 内核</div>
           <div className="text-xs font-mono text-slate-600 break-all">{bootError}</div>
         </div>
       </div>
@@ -398,8 +398,8 @@ export default function App() {
     return (
       <div className="w-full h-full flex items-center justify-center bg-[#EBF2FC] text-slate-700">
         <div className="flex flex-col items-center gap-3">
-          <img src="./avatar.png" alt="UueiPulse" className="w-12 h-12 rounded-2xl shadow-md" />
-          <div className="text-sm font-semibold">正在唤醒 UueiPulse Rust 安全内核…</div>
+          <img src="./avatar.png" alt="KuguaGC" className="w-12 h-12 rounded-2xl shadow-md" />
+          <div className="text-sm font-semibold">正在唤醒 KuguaGC Rust 安全内核…</div>
         </div>
       </div>
     );
@@ -430,10 +430,10 @@ export default function App() {
           <div className="flex items-center gap-2.5">
             <img
               src="./avatar.png"
-              alt="UueiPulse"
+              alt="KuguaGC"
               className="w-7 h-7 rounded-xl object-cover shadow-sm border border-white/60"
             />
-            <span className="text-sm font-bold tracking-tight t1">UueiPulse</span>
+            <span className="text-sm font-bold tracking-tight t1">KuguaGC</span>
             <span
               className="px-2 py-0.5 rounded-full text-[10.5px] font-medium glass-sub"
               style={{ color: status.safe_read_only_mode ? 'var(--accent-rose)' : 'var(--accent-blue)' }}

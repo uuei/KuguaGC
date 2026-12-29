@@ -25,7 +25,7 @@ import type {
   ProcessInfo,
   SystemStatusSummary,
   UiTheme,
-  UueiPulseConfig,
+  KuguaGcConfig,
 } from '../types/api';
 
 const GIB = 1024 ** 3;
@@ -101,7 +101,7 @@ export function DashboardPage({
   onPatchConfig,
 }: {
   status: SystemStatusSummary;
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   processes: ProcessInfo[];
   ramHistory: number[];
   vramHistory: number[];
@@ -112,7 +112,7 @@ export function DashboardPage({
   onTrimMemory: (mode: 'gentle' | 'deep') => Promise<void>;
   onTrimSingleProcess: (p: ProcessInfo) => Promise<void>;
   onToggleEcoQoS: (next: boolean) => Promise<void>;
-  onPatchConfig: (patch: (prev: UueiPulseConfig) => UueiPulseConfig) => Promise<void>;
+  onPatchConfig: (patch: (prev: KuguaGcConfig) => KuguaGcConfig) => Promise<void>;
 }) {
   const lang = config.language;
   const [orbState, setOrbState] = useState<'idle' | 'busy' | 'done'>('idle');

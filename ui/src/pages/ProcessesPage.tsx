@@ -4,7 +4,7 @@ import { RotateCcw, Shield, Snowflake, Sun, X } from 'lucide-react';
 import { CopyButton, GelSwitch, LiquidGlassCard, SegmentedControl } from '../components/MotionPrimitives';
 import { fireClickSpark } from '../components/LiquidGlassDefs';
 import { formatBytes } from '../lib/bridge';
-import type { ProcessInfo, SystemStatusSummary, UiTheme, UueiPulseConfig } from '../types/api';
+import type { ProcessInfo, SystemStatusSummary, UiTheme, KuguaGcConfig } from '../types/api';
 
 type ProcFilter = 'apps' | 'ai' | 'eco' | 'all';
 
@@ -23,7 +23,7 @@ export function ProcessesPage({
   onCopied,
 }: {
   status: SystemStatusSummary;
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   processes: ProcessInfo[];
   theme: UiTheme;
   onRestoreAll: () => Promise<void>;
@@ -319,8 +319,8 @@ export function ProcessesPage({
                     style={{ color: 'var(--accent-emerald)' }}
                   >
                     {lang === 'zh_cn'
-                      ? '系统关键受保护进程：UueiPulse 安全内核禁止对其进行修剪、降权、冻结或终止。'
-                      : 'System-critical protected process: UueiPulse safety laws forbid trimming, throttling, or suspending it.'}
+                      ? '系统关键受保护进程：KuguaGC 安全内核禁止对其进行修剪、降权、冻结或终止。'
+                      : 'System-critical protected process: KuguaGC safety laws forbid trimming, throttling, or suspending it.'}
                   </div>
                 ) : (
                   <div className="relative z-10 space-y-2 pt-1">

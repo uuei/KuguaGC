@@ -1,0 +1,29 @@
+[package]
+name = "kugua-service"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Privileged Windows Service (KuguaGCService) and portable governor runtime for KuguaGC."
+
+[[bin]]
+name = "KuguaGCService"
+path = "src/main.rs"
+
+[dependencies]
+kugua-domain.workspace = true
+kugua-sys.workspace = true
+kugua-ipc.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+
+[build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+rusqlite.workspace = true

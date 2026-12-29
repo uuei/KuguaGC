@@ -1,0 +1,28 @@
+[package]
+name = "kugua-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI (kugua-gc) and policy-gated local stdio MCP server for KuguaGC."
+
+[[bin]]
+name = "kugua-gc"
+path = "src/main.rs"
+
+[dependencies]
+kugua-domain.workspace = true
+kugua-sys.workspace = true
+kugua-ipc.workspace = true
+kugua-service.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing-subscriber.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

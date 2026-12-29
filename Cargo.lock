@@ -1864,6 +1864,114 @@ dependencies = [
 ]
 
 [[package]]
+name = "kugua-cli"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "kugua-domain",
+ "kugua-ipc",
+ "kugua-service",
+ "kugua-sys",
+ "serde",
+ "serde_json",
+ "tracing-subscriber",
+ "winresource",
+]
+
+[[package]]
+name = "kugua-domain"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "jwalk",
+ "proptest",
+ "rayon",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 0.8.2",
+]
+
+[[package]]
+name = "kugua-gui"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "kugua-domain",
+ "kugua-ipc",
+ "kugua-service",
+ "kugua-sys",
+ "kugua-tray",
+ "mime_guess",
+ "rfd",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "tao",
+ "tracing",
+ "tracing-subscriber",
+ "winresource",
+ "wry",
+]
+
+[[package]]
+name = "kugua-ipc"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "kugua-domain",
+ "kugua-sys",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kugua-service"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "kugua-domain",
+ "kugua-ipc",
+ "kugua-sys",
+ "rusqlite",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "winresource",
+]
+
+[[package]]
+name = "kugua-sys"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "kugua-domain",
+ "tempfile",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "kugua-tray"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "kugua-domain",
+ "muda",
+ "png",
+ "tray-icon",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3872,114 +3980,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuei-cli"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "serde",
- "serde_json",
- "tracing-subscriber",
- "uuei-domain",
- "uuei-ipc",
- "uuei-service",
- "uuei-sys",
- "winresource",
-]
-
-[[package]]
-name = "uuei-domain"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "jwalk",
- "proptest",
- "rayon",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.24",
- "toml 0.8.2",
-]
-
-[[package]]
-name = "uuei-gui"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "mime_guess",
- "rfd",
- "rust-embed",
- "serde",
- "serde_json",
- "tao",
- "tracing",
- "tracing-subscriber",
- "uuei-domain",
- "uuei-ipc",
- "uuei-service",
- "uuei-sys",
- "uuei-tray",
- "winresource",
- "wry",
-]
-
-[[package]]
-name = "uuei-ipc"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "uuei-domain",
- "uuei-sys",
-]
-
-[[package]]
-name = "uuei-service"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "rusqlite",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "uuei-domain",
- "uuei-ipc",
- "uuei-sys",
- "winresource",
-]
-
-[[package]]
-name = "uuei-sys"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "tempfile",
- "tracing",
- "uuei-domain",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "uuei-tray"
-version = "2.0.0"
-dependencies = [
- "anyhow",
- "muda",
- "png",
- "tray-icon",
- "uuei-domain",
-]
 
 [[package]]
 name = "uuid"

@@ -3,7 +3,7 @@ import NumberFlow from '@number-flow/react';
 import { RefreshCw, RotateCcw, ShieldCheck } from 'lucide-react';
 import { CopyButton, LiquidGlassCard, SegmentedControl } from '../components/MotionPrimitives';
 import { formatBytes } from '../lib/bridge';
-import type { AuditRecord, UueiPulseConfig } from '../types/api';
+import type { AuditRecord, KuguaGcConfig } from '../types/api';
 
 type AuditFilter = 'all' | 'cleanup' | 'memory' | 'process' | 'blocked';
 
@@ -26,7 +26,7 @@ export function AuditPage({
   onRefresh,
   onCopied,
 }: {
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   auditLogs: AuditRecord[];
   onRefresh: () => Promise<void>;
   onCopied: () => void;

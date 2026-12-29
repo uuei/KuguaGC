@@ -1,0 +1,36 @@
+[package]
+name = "kugua-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Native Windows WebView2 Liquid Glass desktop interface for KuguaGC by uuei."
+
+[[bin]]
+name = "KuguaGC"
+path = "src/main.rs"
+
+[dependencies]
+kugua-domain.workspace = true
+kugua-sys.workspace = true
+kugua-ipc.workspace = true
+kugua-service.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+kugua-tray.workspace = true
+tao.workspace = true
+wry.workspace = true
+rfd.workspace = true
+
+[build-dependencies]
+winresource.workspace = true

@@ -1,7 +1,7 @@
 import { CopyButton, LiquidGlassCard } from '../components/MotionPrimitives';
 import { fireClickSpark } from '../components/LiquidGlassDefs';
 import { formatBytes } from '../lib/bridge';
-import type { ShadowProcessFinding, UiTheme, UueiPulseConfig } from '../types/api';
+import type { ShadowProcessFinding, UiTheme, KuguaGcConfig } from '../types/api';
 
 export function ShadowRadarPage({
   config,
@@ -11,7 +11,7 @@ export function ShadowRadarPage({
   onAddWhitelist,
   onCopied,
 }: {
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   shadows: ShadowProcessFinding[];
   theme: UiTheme;
   onReap: (targets: ShadowProcessFinding[]) => Promise<void>;

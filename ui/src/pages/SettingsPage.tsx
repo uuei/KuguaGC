@@ -28,10 +28,10 @@ import type {
   UiMode,
   UiTheme,
   UpdateStatePayload,
-  UueiPulseConfig,
+  KuguaGcConfig,
 } from '../types/api';
 
-const REPO_URL = 'https://github.com/uuei/UueiPulse';
+const REPO_URL = 'https://github.com/uuei/KuguaGC';
 
 export function SettingsPage({
   status,
@@ -44,15 +44,15 @@ export function SettingsPage({
   onLivePreviewPatch,
 }: {
   status: SystemStatusSummary;
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   updateState: UpdateStatePayload;
-  onSaveConfig: (next: UueiPulseConfig) => Promise<void>;
-  onRecoverFailClosed: (next: UueiPulseConfig) => Promise<void>;
+  onSaveConfig: (next: KuguaGcConfig) => Promise<void>;
+  onRecoverFailClosed: (next: KuguaGcConfig) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
   onOpenReleaseUrl: (url: string) => Promise<void>;
-  onLivePreviewPatch: (patch: Partial<Pick<UueiPulseConfig, 'theme' | 'glass_mode' | 'bezier_easing' | 'language'>>) => void;
+  onLivePreviewPatch: (patch: Partial<Pick<KuguaGcConfig, 'theme' | 'glass_mode' | 'bezier_easing' | 'language'>>) => void;
 }) {
-  const [draft, setDraft] = useState<UueiPulseConfig>(config);
+  const [draft, setDraft] = useState<KuguaGcConfig>(config);
   const [newProc, setNewProc] = useState('');
   const [newPath, setNewPath] = useState('');
   const [newRoot, setNewRoot] = useState('');
@@ -65,7 +65,7 @@ export function SettingsPage({
   const lang = draft.language;
   const s = getStrings(lang);
 
-  const updateImmediate = (updater: (prev: UueiPulseConfig) => UueiPulseConfig) => {
+  const updateImmediate = (updater: (prev: KuguaGcConfig) => KuguaGcConfig) => {
     setDraft((prev) => {
       const next = updater(prev);
       onLivePreviewPatch({
@@ -518,17 +518,17 @@ export function SettingsPage({
         </LiquidGlassCard>
       </div>
 
-      {/* Row 3: About UueiPulse & GitHub Releases Auto-Update (ONLY here in Settings!) */}
+      {/* Row 3: About KuguaGC & GitHub Releases Auto-Update (ONLY here in Settings!) */}
       <LiquidGlassCard beam className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
         <div className="relative z-10 flex items-center gap-4">
           <img
             src="./avatar.png"
-            alt="UueiPulse"
+            alt="KuguaGC"
             className="w-16 h-16 rounded-2xl object-cover shadow-lg border border-white/50 shrink-0"
           />
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <span className="text-lg font-bold t1">UueiPulse</span>
+              <span className="text-lg font-bold t1">KuguaGC</span>
               <span
                 className="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-sky-500/15 border border-sky-400/40"
                 style={{ color: 'var(--accent-blue)' }}
@@ -550,7 +550,7 @@ export function SettingsPage({
                 className="hover:underline inline-flex items-center gap-1 cursor-pointer"
                 style={{ color: 'var(--accent-blue)' }}
               >
-                <span>github.com/uuei/UueiPulse</span>
+                <span>github.com/uuei/KuguaGC</span>
                 <ExternalLink size={11} />
               </button>
             </div>

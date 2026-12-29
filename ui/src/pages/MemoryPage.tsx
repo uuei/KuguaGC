@@ -10,7 +10,7 @@ import type {
   ProcessInfo,
   SystemStatusSummary,
   UiTheme,
-  UueiPulseConfig,
+  KuguaGcConfig,
 } from '../types/api';
 
 const GIB = 1024 ** 3;
@@ -27,13 +27,13 @@ export function MemoryPage({
   onElevate,
 }: {
   status: SystemStatusSummary;
-  config: UueiPulseConfig;
+  config: KuguaGcConfig;
   processes: ProcessInfo[];
   trimHistory: MemoryTrimReport[];
   theme: UiTheme;
   onTrimMemory: (mode: MemoryTrimMode, dryRun: boolean) => Promise<void>;
   onTrimSingleProcess: (p: ProcessInfo) => Promise<void>;
-  onPatchConfig: (patch: (prev: UueiPulseConfig) => UueiPulseConfig) => Promise<void>;
+  onPatchConfig: (patch: (prev: KuguaGcConfig) => KuguaGcConfig) => Promise<void>;
   onElevate: () => Promise<void>;
 }) {
   const lang = config.language;

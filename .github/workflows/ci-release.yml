@@ -1,4 +1,4 @@
-name: UueiPulse CI & Windows Release
+name: KuguaGC CI & Windows Release
 
 on:
   push:
@@ -36,9 +36,9 @@ jobs:
         run: cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings
       - name: Run full workspace tests & proptest
         run: cargo test --workspace
-      - name: Enforce #![forbid(unsafe_code)] on every crate root outside uuei-sys
+      - name: Enforce #![forbid(unsafe_code)] on every crate root outside kugua-sys
         run: |
-          for crate in uuei-domain uuei-ipc uuei-service uuei-tray uuei-gui uuei-cli; do
+          for crate in kugua-domain kugua-ipc kugua-service kugua-tray kugua-gui kugua-cli; do
             for entry in "crates/$crate/src/lib.rs" "crates/$crate/src/main.rs"; do
               if [ -f "$entry" ]; then
                 head -n 5 "$entry" | grep -q '#!\[forbid(unsafe_code)\]' || { echo "Missing #![forbid(unsafe_code)] at top of $entry"; exit 1; }
@@ -90,9 +90,9 @@ jobs:
             }
           }
           $ver = "${{ steps.meta.outputs.version }}"
-          makensis "/DTARGET_DIR=..\..\target\x86_64-pc-windows-msvc\release" "/DVERSION=$ver" packaging\windows\UueiPulse.nsi
+          makensis "/DTARGET_DIR=..\..\target\x86_64-pc-windows-msvc\release" "/DVERSION=$ver" packaging\windows\KuguaGC.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
-          $exe = "dist\UueiPulse-$ver-x64-setup.exe"
+          $exe = "dist\KuguaGC-$ver-x64-setup.exe"
           $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h  $(Split-Path $exe -Leaf)`n" | Out-File -Encoding ascii -NoNewline "$exe.sha256"
       - name: Build MSI Installer (WiX v4) + SHA256
@@ -104,17 +104,17 @@ jobs:
           }
           Push-Location packaging\windows
           try {
-            wix build UueiPulse.wxs -d "Version=$ver" -o "..\..\dist\UueiPulse-$ver-x64.msi"
+            wix build KuguaGC.wxs -d "Version=$ver" -o "..\..\dist\KuguaGC-$ver-x64.msi"
             if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
           }
-          $msi = "dist\UueiPulse-$ver-x64.msi"
+          $msi = "dist\KuguaGC-$ver-x64.msi"
           $h = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h  $(Split-Path $msi -Leaf)`n" | Out-File -Encoding ascii -NoNewline "$msi.sha256"
       - uses: actions/upload-artifact@v4
         with:
-          name: UueiPulse-windows-x64
+          name: KuguaGC-windows-x64
           path: |
             dist/*.zip
             dist/*.msi
@@ -132,7 +132,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: UueiPulse-windows-x64
+          name: KuguaGC-windows-x64
           path: dist
       - name: Verify SHA256 checksums before publishing
         working-directory: dist
@@ -146,6 +146,6 @@ jobs:
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "UueiPulse $TAG (by uuei)" \
+              --title "KuguaGC $TAG (by uuei)" \
               --generate-notes
           fi
