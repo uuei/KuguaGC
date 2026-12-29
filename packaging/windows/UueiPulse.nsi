@@ -110,6 +110,14 @@ Section "Install Privileged Background Service (UueiPulseService)" SecService
   nsExec::ExecToLog 'sc start UueiPulseService'
 SectionEnd
 
+Section "Add uuei-pulse CLI to System PATH" SecPath
+  nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = '$INSTDIR'.TrimEnd('\'); $$cur = [Environment]::GetEnvironmentVariable('Path', 'Machine'); $$parts = @(); if ($$cur) { $$parts = @(($$cur -split ';') | Where-Object { $$_ -and $$_.TrimEnd('\') -ine $$dir }) }; $$parts += $$dir; [Environment]::SetEnvironmentVariable('Path', ($$parts -join ';'), 'Machine')"`
+SectionEnd
+
+Section "Start UueiPulse Minimized in System Tray on Login" SecAutostart
+  WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "UueiPulse" '"$INSTDIR\UueiPulse.exe" --minimized'
+SectionEnd
+
 Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
@@ -117,6 +125,9 @@ Section "Uninstall"
   !insertmacro StopExistingUueiPulse
   IfFileExists "$INSTDIR\UueiPulseService.exe" 0 +2
     nsExec::ExecToLog '"$INSTDIR\UueiPulseService.exe" --uninstall'
+
+  DeleteRegValue HKLM "Software\Microsoft\Windows\CurrentVersion\Run" "UueiPulse"
+  nsExec::ExecToLog `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$dir = '$INSTDIR'.TrimEnd('\'); $$cur = [Environment]::GetEnvironmentVariable('Path', 'Machine'); if ($$cur) { $$parts = @(($$cur -split ';') | Where-Object { $$_ -and $$_.TrimEnd('\') -ine $$dir }); [Environment]::SetEnvironmentVariable('Path', ($$parts -join ';'), 'Machine') }"`
 
   Delete "$INSTDIR\UueiPulse.exe"
   Delete "$INSTDIR\UueiPulseService.exe"

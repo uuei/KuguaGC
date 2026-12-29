@@ -152,3 +152,27 @@ pub fn ensure_secure_service_data_dir(dir: &std::path::Path) -> anyhow::Result<(
         Ok(())
     }
 }
+
+/// Returns `true` if the current process itself holds an elevated Administrator/SYSTEM token.
+pub fn is_current_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::handles::is_current_process_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// Relaunches the current GUI/CLI binary via UAC (`ShellExecuteW("runas")`) on Windows.
+pub fn relaunch_self_elevated() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        win::handles::relaunch_self_elevated()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        anyhow::bail!("UAC elevation relaunch is only available on Windows")
+    }
+}

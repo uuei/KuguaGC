@@ -113,6 +113,11 @@ pub fn decode_app_window_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     decode_ico_png_rgba(APP_ICO_BYTES, 64)
 }
 
+/// Decodes a high-resolution (128x128) RGBA brand avatar for the GUI top bar & About dialog.
+pub fn decode_brand_avatar_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    decode_ico_png_rgba(APP_ICO_BYTES, 128)
+}
+
 /// Decodes the embedded UueiPulse tray icon (32x32) with procedural fallback.
 pub fn decode_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     decode_ico_png_rgba(TRAY_ICO_BYTES, 32)
@@ -363,5 +368,9 @@ mod tests {
         let (app_rgba, aw, ah) = decode_app_window_icon_rgba().expect("app icon PNG-in-ICO");
         assert_eq!((aw, ah), (64, 64));
         assert_eq!(app_rgba.len(), 64 * 64 * 4);
+
+        let (av_rgba, vw, vh) = decode_brand_avatar_rgba().expect("brand avatar PNG-in-ICO");
+        assert_eq!((vw, vh), (128, 128));
+        assert_eq!(av_rgba.len(), 128 * 128 * 4);
     }
 }

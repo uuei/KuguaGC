@@ -1243,3 +1243,171 @@ pub fn run_service_loop(
     tracing::info!("UueiPulseService stopped cleanly; restored {restored} processes.");
     Ok(())
 }
+
+/// Interactive Session 1+ disk executor used by GUI/CLI when connected to `UueiPulseService`
+/// (which runs as `LocalSystem` in Session 0).
+///
+/// Running user-profile cleanup, WSL `.vhdx` discovery, Desktop Recycle Bin (`FOF_ALLOWUNDO`),
+/// Storage Sense (`cleanmgr.exe`), SQLite `VACUUM`, BLAKE3 dedup, and Restart Manager queries
+/// inside the logged-in user's own session ensures:
+/// 1. `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, and `%TEMP%` resolve to the REAL user
+///    rather than `C:\Windows\System32\config\systemprofile`.
+/// 2. Recycled files land in the user's visible Desktop Recycle Bin.
+/// 3. Least-privilege: user cleanup runs under the user's own OS token while still honoring
+///    `SafetyValidator` and the service's authoritative Fail-Closed state.
+pub struct InteractiveDiskExecutor {
+    hal: Arc<dyn SystemHal>,
+    rule_pack: RulePack,
+    env_map: HashMap<String, String>,
+    validator: SafetyValidator,
+    audit: AuditJournal,
+}
+
+impl InteractiveDiskExecutor {
+    pub fn new(hal: Arc<dyn SystemHal>, paths: &AppPaths) -> Self {
+        let env_map = collect_process_env_upper();
+        let rule_pack = RulePack::builtin();
+        let validator = SafetyValidator::new(&rule_pack, env_map.clone());
+        let audit = AuditJournal::new(paths.audit_log_file.clone(), 10 * 1024 * 1024);
+        Self {
+            hal,
+            rule_pack,
+            env_map,
+            validator,
+            audit,
+        }
+    }
+
+    pub fn is_disk_only_plan(plan: &ExecutionPlan) -> bool {
+        !plan.actions.is_empty()
+            && plan.actions.iter().all(|a| {
+                matches!(
+                    a,
+                    PlanAction::RecycleFile { .. }
+                        | PlanAction::PermanentDeleteFile { .. }
+                        | PlanAction::VacuumSqlite { .. }
+                        | PlanAction::RunStorageSenseHandler { .. }
+                )
+            })
+    }
+
+    /// Reconstructs an authoritative `WhitelistState` from `UueiPulseService` status & config.
+    /// Strictly Fail-Closed on any IPC error or active service safe-mode flag.
+    pub fn whitelist_from_service_ipc(client: &uuei_ipc::IpcClient) -> WhitelistState {
+        let status = match client.send(IpcCommand::GetStatus) {
+            Ok(IpcResult::Status(st)) => st,
+            Ok(IpcResult::Error { code, message }) => {
+                return WhitelistState::FailedClosed {
+                    reason: format!("Service status unavailable ([{code}] {message})"),
+                    fallback_view: UueiPulseConfig::default(),
+                };
+            }
+            _ => {
+                return WhitelistState::FailedClosed {
+                    reason: "Failed to verify UueiPulseService safety state over IPC".to_string(),
+                    fallback_view: UueiPulseConfig::default(),
+                };
+            }
+        };
+        let cfg = match client.send(IpcCommand::GetConfig) {
+            Ok(IpcResult::Config(c)) => c,
+            _ => {
+                return WhitelistState::FailedClosed {
+                    reason: "Failed to read UueiPulseService config over IPC".to_string(),
+                    fallback_view: UueiPulseConfig::default(),
+                };
+            }
+        };
+        if status.safe_read_only_mode {
+            WhitelistState::FailedClosed {
+                reason: status
+                    .safe_mode_reason
+                    .unwrap_or_else(|| "UueiPulseService is in Fail-Closed Safe Mode".to_string()),
+                fallback_view: cfg,
+            }
+        } else {
+            WhitelistState::Healthy(cfg)
+        }
+    }
+
+    pub fn scan_cleanup(&self, whitelist: &WhitelistState) -> IpcResult {
+        let winapp2 = load_winapp2_rules(whitelist.config().cleanup.winapp2_path.as_deref());
+        let candidates = scan_cleanup_candidates(
+            &self.rule_pack,
+            &winapp2,
+            whitelist,
+            &self.validator,
+            self.hal.as_ref(),
+            &self.env_map,
+        );
+        IpcResult::CleanupCandidates(candidates)
+    }
+
+    pub fn scan_wsl_vhdx(&self) -> IpcResult {
+        IpcResult::WslVhdx(scan_wsl_vhdx(&self.env_map))
+    }
+
+    pub fn execute_disk_plan(&self, plan: &ExecutionPlan, whitelist: &WhitelistState) -> IpcResult {
+        self.audit
+            .set_max_bytes(whitelist.config().cleanup.max_audit_log_bytes);
+        match self
+            .validator
+            .validate_plan(plan, whitelist, self.hal.as_ref())
+        {
+            Ok(validated) => {
+                let report = execute_validated_plan_with_tracker(
+                    &validated,
+                    self.hal.as_ref(),
+                    &self.audit,
+                    None,
+                    None,
+                );
+                IpcResult::Execution(report)
+            }
+            Err(violation) => err_res("SAFETY_VIOLATION", violation.to_string()),
+        }
+    }
+
+    pub fn scan_treemap_local(&self, root: &std::path::Path) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(root) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        if let Ok(Some(mft_tree)) = self.hal.scan_volume_mft(root) {
+            return IpcResult::DiskTreemap(mft_tree);
+        }
+        IpcResult::DiskTreemap(scan_directory_treemap_fallback(root, 4, 64))
+    }
+
+    pub fn find_duplicates(&self, root: &std::path::Path, min_bytes: u64) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(root) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        IpcResult::Duplicates(find_duplicate_files(root, min_bytes.max(1)))
+    }
+
+    pub fn find_file_locks(&self, path: &std::path::Path) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(path) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        match self.hal.find_file_locks(path) {
+            Ok(locks) => IpcResult::FileLocks(locks),
+            Err(e) => err_res("FILE_LOCK_QUERY_FAILED", e.to_string()),
+        }
+    }
+
+    pub fn recent_audit_logs(&self, limit: usize) -> Vec<AuditRecord> {
+        self.audit.read_recent(limit.min(500)).unwrap_or_default()
+    }
+}
+
+/// Merges service-side and interactive-user-session audit logs newest-first up to `limit`.
+pub fn merge_audit_logs(
+    mut service_logs: Vec<AuditRecord>,
+    user_logs: Vec<AuditRecord>,
+    limit: usize,
+) -> Vec<AuditRecord> {
+    service_logs.extend(user_logs);
+    service_logs.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    service_logs.truncate(limit.min(500));
+    service_logs
+}

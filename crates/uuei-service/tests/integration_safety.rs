@@ -701,12 +701,11 @@ fn ipc_client_server_roundtrip_with_governor_runtime() {
     let server = IpcServer::bind(&pipe_str).unwrap();
     let rt_clone = Arc::clone(&runtime);
     let handle = std::thread::spawn(move || {
-        server
-            .serve_one(|cmd| rt_clone.handle_command(cmd))
-            .unwrap();
-        server
-            .serve_one(|cmd| rt_clone.handle_command(cmd))
-            .unwrap();
+        for _ in 0..3 {
+            server
+                .serve_one(|cmd| rt_clone.handle_command(cmd))
+                .unwrap();
+        }
     });
 
     let client = IpcClient::new(pipe_str);
@@ -721,6 +720,12 @@ fn ipc_client_server_roundtrip_with_governor_runtime() {
             assert!(st.shadow_process_count >= 1);
         }
         other => panic!("unexpected status result: {other:?}"),
+    }
+    match client.send(IpcCommand::ListProcesses).unwrap() {
+        IpcResult::Processes(list) => {
+            assert!(!list.is_empty(), "expected non-empty process list over IPC");
+        }
+        other => panic!("unexpected list processes result: {other:?}"),
     }
     handle.join().unwrap();
 }
@@ -1174,4 +1179,173 @@ fn r2_dormant_project_dirty_git_unc_gitdir_and_audit_rotation() {
         "expected rotated backup file rot_ops.jsonl.1"
     );
     assert!(!audit.read_recent(10).unwrap().is_empty());
+}
+
+#[test]
+fn r4_system_temp_container_per_file_idle_filter_and_interactive_disk_executor() {
+    use std::time::{Duration as StdDuration, SystemTime};
+    use uuei_domain::disk::build_cleanup_plan;
+    use uuei_service::{merge_audit_logs, InteractiveDiskExecutor};
+
+    let tmp = TempDir::new().unwrap();
+    let fake_profile = tmp.path().join("user_home");
+    let fake_local = fake_profile.join("AppData").join("Local");
+    let fake_temp = fake_local.join("Temp");
+    let fake_ollama_blobs = fake_profile.join(".ollama").join("models").join("blobs");
+    std::fs::create_dir_all(&fake_temp).unwrap();
+    std::fs::create_dir_all(&fake_ollama_blobs).unwrap();
+
+    let now_sys = SystemTime::now();
+    let old_5d = now_sys - StdDuration::from_secs(5 * 86_400);
+    let old_45d = now_sys - StdDuration::from_secs(45 * 86_400);
+
+    // 1. %TEMP% has 1 brand-new active file + 1 aged 5-day-old file
+    let temp_fresh = fake_temp.join("active_session.tmp");
+    let temp_old = fake_temp.join("stale_installer.tmp");
+    std::fs::write(&temp_fresh, b"fresh-temp-data").unwrap();
+    std::fs::write(&temp_old, b"old-temp-data-to-clean").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&temp_old)
+        .unwrap()
+        .set_modified(old_5d)
+        .unwrap();
+
+    // 2. Ollama blobs has 1 brand-new model + 1 unused 45-day-old model
+    let ollama_fresh = fake_ollama_blobs.join("sha256-fresh-model");
+    let ollama_old = fake_ollama_blobs.join("sha256-old-model");
+    std::fs::write(&ollama_fresh, b"fresh-weights").unwrap();
+    std::fs::write(&ollama_old, b"old-unused-weights").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&ollama_old)
+        .unwrap()
+        .set_modified(old_45d)
+        .unwrap();
+
+    let mut env_map = HashMap::new();
+    env_map.insert(
+        "USERPROFILE".to_string(),
+        fake_profile.to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "LOCALAPPDATA".to_string(),
+        fake_local.to_string_lossy().into_owned(),
+    );
+    // Point BOTH %TEMP% and %LOCALAPPDATA%\Temp to the exact same directory to test deduplication!
+    env_map.insert("TEMP".to_string(), fake_temp.to_string_lossy().into_owned());
+
+    let rule_pack = RulePack::builtin();
+    let validator = SafetyValidator::new(&rule_pack, env_map.clone());
+    let wl = WhitelistState::Healthy(UueiPulseConfig::default());
+    let hal = Arc::new(MockSystemHal::new(true));
+
+    // %TEMP% root itself MUST remain hard-protected from direct deletion!
+    assert!(matches!(
+        validator.validate_cleanup_path(&fake_temp, &wl, hal.as_ref()),
+        Err(SafetyViolation::ProtectedPath(_))
+    ));
+
+    let candidates =
+        scan_cleanup_candidates(&rule_pack, &[], &wl, &validator, hal.as_ref(), &env_map);
+
+    // SystemTemp candidate MUST be found once (deduplicated) and contain ONLY `temp_old`!
+    let temp_cands: Vec<_> = candidates
+        .iter()
+        .filter(|c| c.rule_id == "sys.windows.temp" && c.path == fake_temp)
+        .collect();
+    assert_eq!(
+        temp_cands.len(),
+        1,
+        "expected deduplicated single %TEMP% candidate, got {temp_cands:?}"
+    );
+    assert_eq!(temp_cands[0].matched_files, vec![temp_old.clone()]);
+    assert!(temp_cands[0].idle_days >= 4);
+
+    // Ollama candidate MUST NOT be hidden by `ollama_fresh`, and MUST match ONLY `ollama_old`!
+    let ollama_cand = candidates
+        .iter()
+        .find(|c| c.rule_id == "ai.ollama.models")
+        .expect("expected 45d-old Ollama blob candidate despite fresh sibling");
+    assert_eq!(ollama_cand.matched_files, vec![ollama_old.clone()]);
+    assert!(ollama_cand.idle_days >= 44);
+
+    // Execute via InteractiveDiskExecutor and verify fresh files & %TEMP% dir survive!
+    let paths = AppPaths {
+        config_file: tmp.path().join("uuei-pulse.toml"),
+        audit_log_file: tmp.path().join("user_ops.jsonl"),
+        data_dir: tmp.path().to_path_buf(),
+        is_portable: true,
+    };
+    let hal_dyn: Arc<dyn SystemHal> = hal.clone();
+    let disk_exec = InteractiveDiskExecutor::new(hal_dyn, &paths);
+
+    let plan = build_cleanup_plan(
+        &[temp_cands[0].clone(), ollama_cand.clone()],
+        false,
+        false,
+        false,
+    );
+    assert!(InteractiveDiskExecutor::is_disk_only_plan(&plan));
+    assert!(!InteractiveDiskExecutor::is_disk_only_plan(
+        &ExecutionPlan {
+            plan_id: "empty".to_string(),
+            created_at: Utc::now(),
+            dry_run: false,
+            automated: false,
+            actions: Vec::new(),
+        }
+    ));
+
+    // Fail-Closed state MUST block disk execution!
+    let fc = WhitelistState::FailedClosed {
+        reason: "corrupt".to_string(),
+        fallback_view: UueiPulseConfig::default(),
+    };
+    assert!(matches!(
+        disk_exec.execute_disk_plan(&plan, &fc),
+        IpcResult::Error { ref code, .. } if code == "SAFETY_VIOLATION"
+    ));
+
+    // Healthy execution deletes ONLY aged files via Recycle Bin, preserving fresh files & %TEMP%!
+    match disk_exec.execute_disk_plan(&plan, &wl) {
+        IpcResult::Execution(rep) => {
+            assert_eq!(rep.succeeded, 2);
+            assert_eq!(rep.failed, 0);
+            assert_eq!(rep.blocked, 0);
+        }
+        other => panic!("unexpected interactive disk exec result: {other:?}"),
+    }
+    assert!(fake_temp.exists(), "%TEMP% root directory MUST survive");
+    assert!(temp_fresh.exists(), "fresh temp file MUST survive");
+    assert!(ollama_fresh.exists(), "fresh Ollama model MUST survive");
+    let recycled = hal.recycled_paths();
+    assert!(
+        recycled.contains(&temp_old),
+        "aged temp file should be sent to Recycle Bin"
+    );
+    assert!(
+        recycled.contains(&ollama_old),
+        "aged Ollama blob should be sent to Recycle Bin"
+    );
+
+    // Merged audit log combines user + service entries newest-first
+    let user_logs = disk_exec.recent_audit_logs(20);
+    assert_eq!(user_logs.len(), 2);
+    let older_svc = AuditRecord {
+        timestamp: Utc::now() - chrono::Duration::seconds(60),
+        plan_id: "svc-1".to_string(),
+        action: "auto_memory_trim_Gentle".to_string(),
+        rule_id: None,
+        target: "2 processes".to_string(),
+        dry_run: false,
+        success: true,
+        bytes_reclaimed: 1024,
+        restore_hint: None,
+        error: None,
+    };
+    let merged = merge_audit_logs(vec![older_svc], user_logs, 10);
+    assert_eq!(merged.len(), 3);
+    assert!(merged[0].timestamp >= merged[1].timestamp);
+    assert!(merged[1].timestamp >= merged[2].timestamp);
 }

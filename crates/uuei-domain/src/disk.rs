@@ -1,7 +1,7 @@
 use crate::audit::{AuditJournal, AuditRecord};
 use crate::config::WhitelistState;
 use crate::rules::{expand_env_template, glob_match_ci, RulePack, Winapp2Entry, Winapp2ExcludeKey};
-use crate::safety::{SafetyValidator, ValidatedPlan};
+use crate::safety::{normalize_path_for_policy, SafetyValidator, ValidatedPlan};
 use crate::types::{
     ActionExecutionResult, CleanupCandidate, CleanupCategory, DiskTreemapNode, DuplicateGroup,
     ExecutionPlan, ExecutionReport, PlanAction, RiskLevel, SystemHal, WslVhdxInfo,
@@ -64,46 +64,74 @@ pub fn scan_cleanup_candidates(
             rule.min_idle_days
         };
 
+        let mut seen_rule_paths = std::collections::HashSet::new();
         for raw_tpl in &rule.paths {
             let Some(expanded) = expand_env_template(raw_tpl, env_map) else {
                 continue;
             };
             for target_path in expand_single_wildcard_path(&expanded) {
-                if !target_path.exists() {
+                let norm_key = normalize_path_for_policy(&target_path.to_string_lossy());
+                if norm_key.is_empty() || !seen_rule_paths.insert(norm_key.clone()) {
                     continue;
                 }
-                if validator
+                let Ok(meta) = std::fs::symlink_metadata(&target_path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+
+                // SystemTemp roots (`%TEMP%`, `%LOCALAPPDATA%\Temp`) are intentionally listed in
+                // `protected_exact_roots` so the directory itself is NEVER deleted, while aged child
+                // files inside them ARE cleanable. Validate syntax + non-reparse on the container,
+                // then validate EVERY individual child file inside `collect_path_files_safely`!
+                let is_temp_container =
+                    rule.category == CleanupCategory::SystemTemp && meta.is_dir();
+                if is_temp_container {
+                    if !whitelist.is_healthy()
+                        || SafetyValidator::validate_path_syntax(&target_path).is_err()
+                        || !matches!(hal.is_reparse_or_symlink(&target_path), Ok(false))
+                        || hal.canonicalize_final_path(&target_path).is_err()
+                    {
+                        continue;
+                    }
+                } else if validator
                     .validate_cleanup_path(&target_path, whitelist, hal)
                     .is_err()
                 {
                     continue;
                 }
 
-                let (size_bytes, idle_days, matched_files) = collect_path_files_safely(
+                let (size_bytes, idle_days, matched_files, skipped_any) = collect_path_files_safely(
                     &target_path,
                     &rule.exclude_globs,
+                    effective_idle,
                     now,
                     validator,
                     whitelist,
                     hal,
                 );
-                if size_bytes == 0 || idle_days < effective_idle {
+                if size_bytes == 0 || matched_files.is_empty() {
                     continue;
                 }
 
-                // If exclude_globs are configured OR this is a SystemTemp root (`%TEMP%`), ALWAYS use
-                // file-level `matched_files` so excluded files and the `%TEMP%` root itself are preserved!
-                let explicit_files = if (!rule.exclude_globs.is_empty()
-                    || rule.category == CleanupCategory::SystemTemp)
-                    && target_path.is_dir()
+                // Always emit explicit file-level `matched_files` when scanning a SystemTemp container,
+                // when `exclude_globs` or `min_idle_days > 0` are active, or when any file was skipped,
+                // so newer files, excluded files, and the `%TEMP%` root itself are ALWAYS preserved!
+                let explicit_files = if meta.is_dir()
+                    && (is_temp_container
+                        || skipped_any
+                        || effective_idle > 0
+                        || !rule.exclude_globs.is_empty())
                 {
-                    if matched_files.is_empty() {
-                        continue;
-                    }
                     matched_files
                 } else {
                     Vec::new()
                 };
+
+                let norm_slash = norm_key.replace('\\', "/");
+                let requires_elevation =
+                    norm_slash.contains("/programdata/") || norm_slash.contains("/windows/");
 
                 candidates.push(CleanupCandidate {
                     id: format!("{}::{}", rule.id, target_path.to_string_lossy()),
@@ -119,7 +147,7 @@ pub fn scan_cleanup_candidates(
                     idle_days,
                     risk: rule.risk,
                     selected_by_default: rule.risk == RiskLevel::Safe,
-                    requires_elevation: false,
+                    requires_elevation,
                     use_recycle_bin: cfg.cleanup.recycle_bin_first,
                     git_dirty: None,
                 });
@@ -276,9 +304,10 @@ fn scan_dormant_project_artifacts(
                 {
                     continue;
                 }
-                let (bytes, _, _) = collect_path_files_safely(
+                let (bytes, _, _, _) = collect_path_files_safely(
                     &art_path,
                     &rule.exclude_globs,
+                    0,
                     now,
                     validator,
                     whitelist,
@@ -1472,24 +1501,26 @@ fn expand_winapp2_excludes(
     globs
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_path_files_safely(
     path: &Path,
     exclude_globs: &[String],
+    min_idle_days: u64,
     now: SystemTime,
     validator: &SafetyValidator,
     whitelist: &WhitelistState,
     hal: &dyn SystemHal,
-) -> (u64, u64, Vec<PathBuf>) {
+) -> (u64, u64, Vec<PathBuf>, bool) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return (0, 0, Vec::new());
+        return (0, 0, Vec::new(), false);
     };
     if meta.file_type().is_symlink() {
-        return (0, 0, Vec::new());
+        return (0, 0, Vec::new(), true);
     }
     if meta.is_file() {
         let p_str = path.to_string_lossy();
         if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
-            return (0, 0, Vec::new());
+            return (0, 0, Vec::new(), true);
         }
         let idle = meta
             .modified()
@@ -1497,44 +1528,62 @@ fn collect_path_files_safely(
             .and_then(|m| now.duration_since(m).ok())
             .map(|d| d.as_secs() / 86400)
             .unwrap_or(0);
-        return (meta.len(), idle, vec![path.to_path_buf()]);
+        if idle < min_idle_days {
+            return (0, 0, Vec::new(), true);
+        }
+        return (meta.len(), idle, vec![path.to_path_buf()], false);
     }
 
     let mut total = 0u64;
-    let mut latest = SystemTime::UNIX_EPOCH;
+    let mut min_matched_idle = u64::MAX;
     let mut files = Vec::new();
+    let mut skipped_any = false;
     for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if entry.path() == path {
+            continue;
+        }
         let ft = entry.file_type();
-        if !ft.is_file() || ft.is_symlink() {
+        if ft.is_symlink() {
+            skipped_any = true;
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
         let p = entry.path();
         let p_str = p.to_string_lossy();
         if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
+            skipped_any = true;
             continue;
         }
         if validator.validate_cleanup_path(&p, whitelist, hal).is_err() {
+            skipped_any = true;
             continue;
         }
         if let Ok(m) = entry.metadata() {
-            total = total.saturating_add(m.len());
-            if let Ok(mt) = m.modified() {
-                if mt > latest {
-                    latest = mt;
-                }
+            let file_idle = m
+                .modified()
+                .ok()
+                .and_then(|mt| now.duration_since(mt).ok())
+                .map(|d| d.as_secs() / 86400)
+                .unwrap_or(0);
+            if file_idle < min_idle_days {
+                skipped_any = true;
+                continue;
             }
+            total = total.saturating_add(m.len());
+            min_matched_idle = min_matched_idle.min(file_idle);
             files.push(p);
+        } else {
+            skipped_any = true;
         }
     }
-    let idle = if latest == SystemTime::UNIX_EPOCH {
+    let idle = if min_matched_idle == u64::MAX {
         0
     } else {
-        now.duration_since(latest)
-            .unwrap_or(Duration::ZERO)
-            .as_secs()
-            / 86400
+        min_matched_idle
     };
-    (total, idle, files)
+    (total, idle, files, skipped_any)
 }
 
 #[allow(clippy::too_many_arguments)]

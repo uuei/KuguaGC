@@ -19,8 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_SUCCESS,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    GetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -37,9 +38,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    GetNamedPipeServerProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeServerProcessId,
+    WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
@@ -178,11 +179,7 @@ impl IpcServerEndpoint {
         }
 
         let peer = inspect_client_peer_credentials(handle.as_raw());
-        Ok(Some(IpcClientStream {
-            handle,
-            is_server_side: true,
-            peer,
-        }))
+        Ok(Some(IpcClientStream { handle, peer }))
     }
 }
 
@@ -503,45 +500,58 @@ fn build_pipe_security_descriptor() -> anyhow::Result<OwnedLocalAlloc> {
     Ok(OwnedLocalAlloc(sd))
 }
 
+/// Overlapped Windows Named Pipe stream.
+///
+/// Safety / Windows Pipe Lifetime Invariant:
+/// Dropping a server-side `IpcClientStream` closes its handle directly via `OwnedHandle`
+/// (`CloseHandle`) and deliberately does NOT call `DisconnectNamedPipe`. Calling
+/// `DisconnectNamedPipe` before the client finishes `ReadFile` discards unread bytes from
+/// the kernel pipe buffer and fails the client with `ERROR_PIPE_NOT_CONNECTED` (`0x000000E9`).
 pub struct IpcClientStream {
     handle: OwnedHandle,
-    is_server_side: bool,
     peer: PeerCredentials,
 }
 
 impl IpcClientStream {
     pub fn connect(pipe_name: &str) -> anyhow::Result<Self> {
         let wide = to_wide_null_checked(pipe_name)?;
-        // SAFETY: Waits briefly for pipe server instance availability.
-        let _ = unsafe { WaitNamedPipeW(wide.as_ptr(), 1500) };
-        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION prevents server from impersonating client token!
-        // SAFETY: Connects to local UueiPulse Named Pipe with identification-only QoS.
-        let raw = unsafe {
-            CreateFileW(
-                wide.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                ptr::null_mut(),
-            )
-        };
-        if raw == INVALID_HANDLE_VALUE || raw.is_null() {
-            return Err(last_win32_error(&format!(
-                "CreateFileW({pipe_name}) failed"
-            )));
+        let mut last_err = 0u32;
+        for attempt in 0..4 {
+            // SAFETY: Waits briefly for pipe server instance availability.
+            let _ = unsafe { WaitNamedPipeW(wide.as_ptr(), 1500) };
+            // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION prevents server from impersonating client token!
+            // SAFETY: Connects to local UueiPulse Named Pipe with identification-only QoS.
+            let raw = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    ptr::null_mut(),
+                )
+            };
+            if let Some(handle) = OwnedHandle::from_raw(raw) {
+                verify_pipe_server_identity(handle.as_raw())?;
+                return Ok(Self {
+                    handle,
+                    peer: PeerCredentials {
+                        pid: 0,
+                        is_elevated_admin: false,
+                    },
+                });
+            }
+            last_err = unsafe { GetLastError() };
+            if last_err == ERROR_PIPE_BUSY && attempt < 3 {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            break;
         }
-        let handle = OwnedHandle::from_raw(raw).expect("non-null validated handle");
-        verify_pipe_server_identity(handle.as_raw())?;
-        Ok(Self {
-            handle,
-            is_server_side: false,
-            peer: PeerCredentials {
-                pid: 0,
-                is_elevated_admin: false,
-            },
-        })
+        Err(anyhow::anyhow!(
+            "CreateFileW({pipe_name}) failed (Win32 error 0x{last_err:08X})"
+        ))
     }
 
     pub fn peer_credentials(&self) -> PeerCredentials {
@@ -553,9 +563,10 @@ impl IpcClientStream {
             anyhow::bail!("IPC frame exceeds maximum allowed size ({MAX_IPC_FRAME_BYTES} bytes)");
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(DEFAULT_IPC_TIMEOUT_MS));
-        let len_bytes = (payload.len() as u32).to_le_bytes();
-        self.write_all_deadline(&len_bytes, deadline)?;
-        self.write_all_deadline(payload, deadline)?;
+        let mut frame = Vec::with_capacity(4 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        self.write_all_deadline(&frame, deadline)?;
         Ok(())
     }
 
@@ -684,17 +695,5 @@ impl IpcClientStream {
             buf = &mut buf[got as usize..];
         }
         Ok(())
-    }
-}
-
-impl Drop for IpcClientStream {
-    fn drop(&mut self) {
-        if self.is_server_side {
-            // Do NOT call blocking FlushFileBuffers here (stalled peer would deadlock server!).
-            // SAFETY: Cleanly disconnects server-side named pipe instance before CloseHandle.
-            unsafe {
-                DisconnectNamedPipe(self.handle.as_raw());
-            }
-        }
     }
 }
