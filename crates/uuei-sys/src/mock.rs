@@ -113,6 +113,8 @@ impl MockSystemHal {
             has_visible_window: false,
             signature_status: SignatureStatus::SignedTrusted,
             is_elevated: true,
+            is_protected: true,
+            parent_name: Some("System Idle".to_string()),
         });
         hal.insert_process(ProcessInfo {
             pid: 2000,
@@ -133,6 +135,8 @@ impl MockSystemHal {
             has_visible_window: true,
             signature_status: SignatureStatus::SignedTrusted,
             is_elevated: false,
+            is_protected: false,
+            parent_name: Some("explorer.exe (alive)".to_string()),
         });
         hal.insert_process(ProcessInfo {
             pid: 4512,
@@ -154,6 +158,8 @@ impl MockSystemHal {
             has_visible_window: false,
             signature_status: SignatureStatus::SignedTrusted,
             is_elevated: false,
+            is_protected: false,
+            parent_name: Some("Cursor.exe (exited 12m ago)".to_string()),
         });
         hal.insert_process(ProcessInfo {
             pid: 5100,
@@ -174,6 +180,8 @@ impl MockSystemHal {
             has_visible_window: false,
             signature_status: SignatureStatus::SignedTrusted,
             is_elevated: false,
+            is_protected: false,
+            parent_name: Some("explorer.exe (alive)".to_string()),
         });
         hal
     }
@@ -523,6 +531,27 @@ impl SystemHal for MockSystemHal {
 
     fn scan_volume_mft(&self, _volume_root: &Path) -> anyhow::Result<Option<DiskTreemapNode>> {
         Ok(None)
+    }
+
+    fn list_local_drives(&self) -> Vec<uuei_domain::types::DriveInfo> {
+        vec![
+            uuei_domain::types::DriveInfo {
+                root: "/tmp".to_string(),
+                label: "System NVMe (Preview)".to_string(),
+                file_system: "NTFS".to_string(),
+                total_bytes: 512 * 1024 * 1024 * 1024,
+                available_bytes: 130 * 1024 * 1024 * 1024,
+                used_bytes: 382 * 1024 * 1024 * 1024,
+            },
+            uuei_domain::types::DriveInfo {
+                root: std::env::var("HOME").unwrap_or_else(|_| "/home/antigravity".to_string()),
+                label: "Data & AI Models".to_string(),
+                file_system: "NTFS".to_string(),
+                total_bytes: 2000 * 1024 * 1024 * 1024,
+                available_bytes: 840 * 1024 * 1024 * 1024,
+                used_bytes: 1160 * 1024 * 1024 * 1024,
+            },
+        ]
     }
 
     fn list_storage_sense_handlers(&self) -> anyhow::Result<Vec<StorageSenseItem>> {

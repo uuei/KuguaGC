@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use uuei_domain::audit::AuditRecord;
 use uuei_domain::config::UueiPulseConfig;
 use uuei_domain::types::{
-    CleanupCandidate, DiskTreemapNode, DuplicateGroup, ExecutionPlan, ExecutionReport,
+    CleanupCandidate, DiskTreemapNode, DriveInfo, DuplicateGroup, ExecutionPlan, ExecutionReport,
     FileLockHolder, MemoryTrimMode, MemoryTrimReport, ProcessIdentity, ProcessInfo,
     ShadowProcessFinding, StorageSenseItem, SystemStatusSummary, WslVhdxInfo,
 };
@@ -45,6 +45,11 @@ pub enum IpcCommand {
         mode: MemoryTrimMode,
         dry_run: bool,
     },
+    /// Directly trims a single validated non-protected process working set without global cooldown.
+    TrimSingleProcess {
+        identity: ProcessIdentity,
+        process_name: String,
+    },
     SetEcoQoSEnabled(bool),
     RestoreAllProcesses,
     FreezeProcess {
@@ -68,6 +73,7 @@ pub enum IpcCommand {
     FindFileLocks {
         path: PathBuf,
     },
+    ListLocalDrives,
     ScanWslVhdx,
     ListStorageSense,
     RecentAuditLogs {
@@ -93,6 +99,7 @@ impl IpcCommand {
             Self::ListProcesses
             | Self::ScanShadowProcesses
             | Self::TrimMemory { .. }
+            | Self::TrimSingleProcess { .. }
             | Self::ScanWslVhdx
             | Self::FindFileLocks { .. } => 30_000,
             _ => 10_000,
@@ -120,6 +127,7 @@ pub enum IpcResult {
     DiskTreemap(DiskTreemapNode),
     Duplicates(Vec<DuplicateGroup>),
     FileLocks(Vec<FileLockHolder>),
+    Drives(Vec<DriveInfo>),
     WslVhdx(Vec<WslVhdxInfo>),
     StorageSense(Vec<StorageSenseItem>),
     AuditLogs(Vec<AuditRecord>),

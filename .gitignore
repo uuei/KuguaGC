@@ -4,5 +4,8 @@
 *.log
 *.jsonl
 dist/
+ui/node_modules/
+ui/dist/
+*.tsbuildinfo
 .DS_Store
 Thumbs.db

@@ -111,7 +111,19 @@ impl SystemHal for WindowsSystemHal {
     }
 
     fn scan_volume_mft(&self, volume_root: &Path) -> anyhow::Result<Option<DiskTreemapNode>> {
-        disk::scan_volume_mft(volume_root)
+        disk::scan_volume_mft_cancellable(volume_root, None)
+    }
+
+    fn scan_volume_mft_cancellable(
+        &self,
+        volume_root: &Path,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<Option<DiskTreemapNode>> {
+        disk::scan_volume_mft_cancellable(volume_root, cancel)
+    }
+
+    fn list_local_drives(&self) -> Vec<uuei_domain::types::DriveInfo> {
+        disk::list_local_drives()
     }
 
     fn list_storage_sense_handlers(&self) -> anyhow::Result<Vec<StorageSenseItem>> {

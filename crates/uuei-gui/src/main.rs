@@ -3,9 +3,9 @@
 //! `UueiPulse.exe` main entry point by uuei.
 
 use uuei_domain::config::AppPaths;
-use uuei_gui::{BackendBridge, UueiPulseApp};
+use uuei_gui::{run_app, BackendBridge};
 
-fn main() -> eframe::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -19,32 +19,18 @@ fn main() -> eframe::Result<()> {
     let paths = AppPaths::resolve(exe_dir.as_deref(), false);
     let backend = BackendBridge::connect_or_portable(paths);
 
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let args: Vec<String> = std::env::args().collect();
+    let start_minimized = args.iter().any(|a| a == "--minimized");
+    let preview_port = args
+        .windows(2)
+        .find(|w| w[0] == "--port")
+        .and_then(|w| w[1].parse::<u16>().ok())
+        .or_else(|| {
+            std::env::var("UUEI_PREVIEW_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+        })
+        .unwrap_or(4173);
 
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1160.0, 740.0])
-        .with_min_inner_size([920.0, 600.0])
-        .with_title("UueiPulse");
-    if let Some((rgba, width, height)) = uuei_tray::decode_app_window_icon_rgba() {
-        viewport = viewport.with_icon(eframe::egui::IconData {
-            rgba,
-            width,
-            height,
-        });
-    }
-    if start_minimized {
-        viewport = viewport.with_visible(false);
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "UueiPulse",
-        options,
-        Box::new(move |cc| Ok(Box::new(UueiPulseApp::new(cc, backend, start_minimized)))),
-    )
+    run_app(backend, start_minimized, preview_port)
 }

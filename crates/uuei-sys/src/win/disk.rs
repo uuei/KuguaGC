@@ -422,6 +422,13 @@ fn utf16_z_to_string(slice: &[u16]) -> String {
 /// and 4Kn drives, plus fragmented multi-extent `$MFT` volumes via Record 0 `$DATA` run decoding.
 /// Strictly requires a volume root (e.g. `C:\`) — subdirectories cleanly return `Ok(None)` for parallel fallback.
 pub fn scan_volume_mft(volume_root: &Path) -> anyhow::Result<Option<DiskTreemapNode>> {
+    scan_volume_mft_cancellable(volume_root, None)
+}
+
+pub fn scan_volume_mft_cancellable(
+    volume_root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Option<DiskTreemapNode>> {
     let root_str = volume_root.to_string_lossy();
     let trimmed = root_str.trim();
     let bytes = trimmed.as_bytes();
@@ -546,6 +553,9 @@ pub fn scan_volume_mft(volume_root: &Path) -> anyhow::Result<Option<DiskTreemapN
         }
 
         while remaining_bytes >= rec_size as u64 && (record_index as usize) < max_records_to_read {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                break 'runs;
+            }
             let want = (remaining_bytes.min(chunk.len() as u64) as usize / align) * align;
             if want < rec_size {
                 break;
@@ -586,6 +596,81 @@ pub fn scan_volume_mft(volume_root: &Path) -> anyhow::Result<Option<DiskTreemapN
     }
 
     Ok(Some(build_treemap_from_mft(volume_root, &records, 4, 64)))
+}
+
+/// Enumerates local fixed and removable storage drives with total/free capacity and filesystem info.
+pub fn list_local_drives() -> Vec<uuei_domain::types::DriveInfo> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    };
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for bit in 0..26u32 {
+        if (mask & (1 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = format!(r"{letter}:\");
+        let Ok(wide_root) = to_wide_null_checked(&root) else {
+            continue;
+        };
+        let dtype = unsafe { GetDriveTypeW(wide_root.as_ptr()) };
+        if dtype != DRIVE_FIXED && dtype != DRIVE_REMOVABLE {
+            continue;
+        }
+
+        let mut free_avail: u64 = 0;
+        let mut total: u64 = 0;
+        let mut total_free: u64 = 0;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide_root.as_ptr(),
+                &mut free_avail,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok == 0 || total == 0 {
+            continue;
+        }
+
+        let mut label_buf = [0u16; 128];
+        let mut fs_buf = [0u16; 64];
+        let _ = unsafe {
+            GetVolumeInformationW(
+                wide_root.as_ptr(),
+                label_buf.as_mut_ptr(),
+                label_buf.len() as u32,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
+            )
+        };
+        let label = utf16_z_to_string(&label_buf);
+        let file_system = utf16_z_to_string(&fs_buf);
+        out.push(uuei_domain::types::DriveInfo {
+            root,
+            label: if label.is_empty() {
+                format!("Local Disk ({letter}:)")
+            } else {
+                label
+            },
+            file_system: if file_system.is_empty() {
+                "NTFS".to_string()
+            } else {
+                file_system
+            },
+            total_bytes: total,
+            available_bytes: free_avail,
+            used_bytes: total.saturating_sub(free_avail),
+        });
+    }
+    out
 }
 
 /// Enumerates real Windows Disk Cleanup / Storage Sense VolumeCaches handlers from HKLM.

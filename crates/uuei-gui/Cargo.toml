@@ -6,7 +6,7 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Native ultra-lightweight egui desktop interface for UueiPulse by uuei."
+description = "Native Windows WebView2 Liquid Glass desktop interface for UueiPulse by uuei."
 
 [[bin]]
 name = "UueiPulse"
@@ -17,12 +17,20 @@ uuei-domain.workspace = true
 uuei-sys.workspace = true
 uuei-ipc.workspace = true
 uuei-service.workspace = true
-uuei-tray.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
-egui.workspace = true
-eframe.workspace = true
+rust-embed.workspace = true
+mime_guess.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+uuei-tray.workspace = true
+tao.workspace = true
+wry.workspace = true
+rfd.workspace = true
 
 [build-dependencies]
 winresource.workspace = true

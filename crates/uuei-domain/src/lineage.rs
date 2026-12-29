@@ -239,6 +239,28 @@ impl ProcessLineageGraph {
     pub fn exited_len(&self) -> usize {
         self.exited.len()
     }
+
+    /// Formats a human-readable parent lineage description for the Process Manager drawer.
+    pub fn parent_display_name(
+        &self,
+        proc_info: &ProcessInfo,
+        now: DateTime<Utc>,
+    ) -> Option<String> {
+        match self.parent_status(proc_info) {
+            ParentStatus::Alive { name } => Some(format!("{name} (alive)")),
+            ParentStatus::Exited { name, exited_at } => {
+                let ago = exited_at
+                    .map(|t| {
+                        let secs = now.signed_duration_since(t).num_seconds().max(0) as u64;
+                        format!("exited {} ago", format_duration_en(secs))
+                    })
+                    .unwrap_or_else(|| "exited".to_string());
+                Some(format!("{name} ({ago})"))
+            }
+            ParentStatus::DeadUnknown => Some(format!("PID {} (exited / orphan)", proc_info.ppid)),
+            ParentStatus::Unknown => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,6 +423,10 @@ pub fn scan_shadow_processes(
             cmdline: p.cmdline.clone(),
             signature_id: sig.id.clone(),
             score: total_score,
+            score_orphan: dim1_orphan_score,
+            score_signature: dim2_sig_score,
+            score_behavior: dim3_behavior_score,
+            score_resource: dim4_resource_score,
             risk: RiskLevel::Review,
             orphan_parent_name,
             parent_exited_secs_ago,

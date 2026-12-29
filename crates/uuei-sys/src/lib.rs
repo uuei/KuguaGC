@@ -210,3 +210,18 @@ pub fn open_github_release_url(url: &str) -> anyhow::Result<()> {
         anyhow::bail!("Opening release URL is supported on Windows desktop sessions")
     }
 }
+
+/// Cross-platform RAII guard for low-IO / low-CPU background scanning threads.
+pub struct BackgroundIoGuard {
+    #[cfg(target_os = "windows")]
+    _inner: win::handles::WinBackgroundIoGuard,
+}
+
+impl BackgroundIoGuard {
+    pub fn enter() -> Self {
+        Self {
+            #[cfg(target_os = "windows")]
+            _inner: win::handles::WinBackgroundIoGuard::enter(),
+        }
+    }
+}

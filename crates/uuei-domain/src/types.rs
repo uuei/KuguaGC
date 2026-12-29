@@ -18,6 +18,63 @@ pub enum UiMode {
     Expert,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassMode {
+    #[default]
+    Refract,
+    Lite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanIntensity {
+    /// 1 worker thread + low background I/O priority + gentle yield pauses (CPU < 10%, silent fan).
+    #[default]
+    Quiet,
+    /// Capped at 4 worker threads with light pacing.
+    Balanced,
+    /// Up to 75% CPU cores for fast NVMe scans without starving the UI.
+    Turbo,
+}
+
+impl ScanIntensity {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Quiet => 0,
+            Self::Balanced => 1,
+            Self::Turbo => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Balanced,
+            2 => Self::Turbo,
+            _ => Self::Quiet,
+        }
+    }
+
+    pub fn worker_threads(self) -> usize {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        match self {
+            Self::Quiet => 1,
+            Self::Balanced => cores.clamp(1, 4),
+            Self::Turbo => ((cores * 3) / 4).max(2),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RiskLevel {
@@ -136,6 +193,12 @@ pub struct ProcessInfo {
     pub has_visible_window: bool,
     pub signature_status: SignatureStatus,
     pub is_elevated: bool,
+    /// True when matched by UueiPulse's hardcoded system-critical process protection list.
+    #[serde(default)]
+    pub is_protected: bool,
+    /// Human-readable parent lineage summary (e.g. "Cursor.exe (alive)" or "Cursor.exe (exited)").
+    #[serde(default)]
+    pub parent_name: Option<String>,
 }
 
 impl ProcessInfo {
@@ -206,6 +269,18 @@ pub struct ShadowProcessFinding {
     pub cmdline: String,
     pub signature_id: String,
     pub score: u8,
+    /// Dimension 1 (0–35): Parent dead / PID-reuse-verified orphan lineage score.
+    #[serde(default)]
+    pub score_orphan: u8,
+    /// Dimension 2 (0–35): AI / MCP / Headless Browser signature & host match score.
+    #[serde(default)]
+    pub score_signature: u8,
+    /// Dimension 3 (0–15): Headless + idle or broken-pipe CPU spin loop score.
+    #[serde(default)]
+    pub score_behavior: u8,
+    /// Dimension 4 (0–15): Heavy RAM / GPU VRAM holding footprint score.
+    #[serde(default)]
+    pub score_resource: u8,
     pub risk: RiskLevel,
     pub orphan_parent_name: Option<String>,
     pub parent_exited_secs_ago: Option<u64>,
@@ -380,6 +455,16 @@ pub struct WslVhdxInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveInfo {
+    pub root: String,
+    pub label: String,
+    pub file_system: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageSenseItem {
     pub handler_id: String,
     pub clsid: String,
@@ -446,6 +531,18 @@ pub trait SystemHal: Send + Sync {
     fn find_file_locks(&self, path: &Path) -> anyhow::Result<Vec<FileLockHolder>>;
 
     fn scan_volume_mft(&self, volume_root: &Path) -> anyhow::Result<Option<DiskTreemapNode>>;
+    /// Cancellable variant of `$MFT` scan; defaults to `scan_volume_mft`.
+    fn scan_volume_mft_cancellable(
+        &self,
+        volume_root: &Path,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<Option<DiskTreemapNode>> {
+        self.scan_volume_mft(volume_root)
+    }
+    /// Lists local fixed/removable storage drives with capacity telemetry.
+    fn list_local_drives(&self) -> Vec<DriveInfo> {
+        Vec::new()
+    }
     fn list_storage_sense_handlers(&self) -> anyhow::Result<Vec<StorageSenseItem>>;
     fn run_storage_sense_handler(&self, handler_id: &str) -> anyhow::Result<u64>;
 

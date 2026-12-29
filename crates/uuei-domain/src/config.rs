@@ -148,6 +148,19 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bezier_easing() -> [f32; 4] {
+    [0.22, 1.0, 0.36, 1.0]
+}
+
+fn default_bento_order() -> Vec<String> {
+    vec![
+        "eco".to_string(),
+        "autotrim".to_string(),
+        "recycle".to_string(),
+        "shadow".to_string(),
+    ]
+}
+
 /// Strict on-disk config wrapper: requires explicit `schema_version` and `[whitelist]` section
 /// so empty/0-byte or truncated files NEVER silently fall back to `Healthy(default)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +171,16 @@ pub struct UueiPulseConfig {
     pub language: Language,
     #[serde(default)]
     pub ui_mode: UiMode,
+    #[serde(default)]
+    pub theme: crate::types::UiTheme,
+    #[serde(default)]
+    pub glass_mode: crate::types::GlassMode,
+    #[serde(default)]
+    pub scan_intensity: crate::types::ScanIntensity,
+    #[serde(default = "default_bezier_easing")]
+    pub bezier_easing: [f32; 4],
+    #[serde(default = "default_bento_order")]
+    pub bento_order: Vec<String>,
     #[serde(default)]
     pub portable_mode: bool,
     #[serde(default = "default_true")]
@@ -176,7 +199,12 @@ impl Default for UueiPulseConfig {
         Self {
             schema_version: 1,
             language: Language::ZhCn,
-            ui_mode: UiMode::Simple,
+            ui_mode: UiMode::Expert,
+            theme: crate::types::UiTheme::Light,
+            glass_mode: crate::types::GlassMode::Refract,
+            scan_intensity: crate::types::ScanIntensity::Quiet,
+            bezier_easing: default_bezier_easing(),
+            bento_order: default_bento_order(),
             portable_mode: false,
             check_updates_on_startup: true,
             memory: MemoryPolicyConfig::default(),
@@ -215,6 +243,20 @@ impl UueiPulseConfig {
         if self.governor.shadow_default_grace_seconds < 10 {
             return Err(ConfigError::ValidationFailed(
                 "governor.shadow_default_grace_seconds must be >= 10s".to_string(),
+            ));
+        }
+        let [x1, y1, x2, y2] = self.bezier_easing;
+        if !x1.is_finite()
+            || !y1.is_finite()
+            || !x2.is_finite()
+            || !y2.is_finite()
+            || !(0.0..=1.0).contains(&x1)
+            || !(0.0..=1.0).contains(&x2)
+            || !(-0.6..=2.0).contains(&y1)
+            || !(-0.6..=2.0).contains(&y2)
+        {
+            return Err(ConfigError::ValidationFailed(
+                "bezier_easing control points out of valid bounds".to_string(),
             ));
         }
         if let Some(ref wp) = self.cleanup.winapp2_path {

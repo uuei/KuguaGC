@@ -453,3 +453,34 @@ pub fn relaunch_self_elevated() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// RAII guard that switches the current worker thread into Windows Background I/O + Low CPU mode
+/// (`THREAD_MODE_BACKGROUND_BEGIN`) so Quiet scans never stutter foreground apps or saturate SSDs.
+pub struct WinBackgroundIoGuard {
+    active: bool,
+}
+
+impl WinBackgroundIoGuard {
+    pub fn enter() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        // SAFETY: Current thread pseudo-handle; toggles thread background I/O priority cleanly.
+        let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        Self { active: ok != 0 }
+    }
+}
+
+impl Drop for WinBackgroundIoGuard {
+    fn drop(&mut self) {
+        if self.active {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            // SAFETY: Restores prior thread priority/I/O priority paired with BEGIN.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        }
+    }
+}

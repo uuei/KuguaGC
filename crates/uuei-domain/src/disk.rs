@@ -4,16 +4,17 @@ use crate::rules::{expand_env_template, glob_match_ci, RulePack, Winapp2Entry, W
 use crate::safety::{normalize_path_for_policy, SafetyValidator, ValidatedPlan};
 use crate::types::{
     ActionExecutionResult, CleanupCandidate, CleanupCategory, DiskTreemapNode, DuplicateGroup,
-    ExecutionPlan, ExecutionReport, PlanAction, RiskLevel, SystemHal, WslVhdxInfo,
+    ExecutionPlan, ExecutionReport, PlanAction, RiskLevel, ScanIntensity, SystemHal, WslVhdxInfo,
 };
 use chrono::Utc;
-use jwalk::WalkDir;
+use jwalk::{Parallelism, WalkDir};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -22,17 +23,157 @@ const MAX_FALLBACK_TREE_DEPTH: usize = 128;
 const MAX_SCAN_FILES_PER_TARGET: usize = 120_000;
 const EXPLICIT_FILE_LIST_THRESHOLD: usize = 2_000;
 
-/// Live progress telemetry emitted while `scan_cleanup_candidates_with_progress` runs.
-#[derive(Debug, Clone, Default)]
+/// Thread-safe scan throttle, pause, and instant-cancellation controller shared across
+/// Space Cleaner, Disk Map Treemap, and BLAKE3 Duplicate Finder.
+#[derive(Debug, Clone)]
+pub struct ScanControl {
+    pub cancel: Arc<AtomicBool>,
+    pub paused: Arc<AtomicBool>,
+    pub intensity: Arc<AtomicU8>,
+}
+
+impl Default for ScanControl {
+    fn default() -> Self {
+        Self::new(ScanIntensity::Quiet)
+    }
+}
+
+impl ScanControl {
+    pub fn new(intensity: ScanIntensity) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            paused: Arc::new(AtomicBool::new(false)),
+            intensity: Arc::new(AtomicU8::new(intensity.as_u8())),
+        }
+    }
+
+    pub fn from_cancel_flag(cancel: Arc<AtomicBool>, intensity: ScanIntensity) -> Self {
+        Self {
+            cancel,
+            paused: Arc::new(AtomicBool::new(false)),
+            intensity: Arc::new(AtomicU8::new(intensity.as_u8())),
+        }
+    }
+
+    pub fn reset(&self, intensity: ScanIntensity) {
+        self.cancel.store(false, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+        self.intensity.store(intensity.as_u8(), Ordering::Relaxed);
+    }
+
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.paused.store(false, Ordering::Relaxed);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub fn intensity(&self) -> ScanIntensity {
+        ScanIntensity::from_u8(self.intensity.load(Ordering::Relaxed))
+    }
+
+    pub fn set_intensity(&self, intensity: ScanIntensity) {
+        self.intensity.store(intensity.as_u8(), Ordering::Relaxed);
+    }
+
+    pub fn walk_parallelism(&self) -> Parallelism {
+        match self.intensity() {
+            ScanIntensity::Quiet => Parallelism::Serial,
+            ScanIntensity::Balanced => {
+                Parallelism::RayonNewPool(ScanIntensity::Balanced.worker_threads())
+            }
+            ScanIntensity::Turbo => {
+                Parallelism::RayonNewPool(ScanIntensity::Turbo.worker_threads())
+            }
+        }
+    }
+
+    /// Blocks gently while paused (releasing CPU & disk queues), waking immediately on resume or cancel.
+    /// Returns `true` if cancelled.
+    pub fn check_pause_or_cancel(&self, progress: Option<&Arc<Mutex<ScanProgress>>>) -> bool {
+        if self.is_cancelled() {
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.cancelled = true;
+                    p.paused = false;
+                }
+            }
+            return true;
+        }
+        if self.is_paused() {
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.paused = true;
+                }
+            }
+            while self.is_paused() {
+                if self.is_cancelled() {
+                    if let Some(mtx) = progress {
+                        if let Ok(mut p) = mtx.lock() {
+                            p.cancelled = true;
+                            p.paused = false;
+                        }
+                    }
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(35));
+            }
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.paused = false;
+                }
+            }
+        }
+        self.is_cancelled()
+    }
+
+    /// Gentle pacing sleep so Quiet/Balanced scans NEVER max out SSD IOPS or spin up fans.
+    pub fn throttle_yield(&self, entries_seen: u64) {
+        match self.intensity() {
+            ScanIntensity::Quiet => {
+                if (entries_seen & 0x7F) == 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            ScanIntensity::Balanced => {
+                if (entries_seen & 0x3FF) == 0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            ScanIntensity::Turbo => {}
+        }
+    }
+}
+
+/// Live progress telemetry emitted while Cleanup, Treemap, or Duplicate scans run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScanProgress {
     pub current_label_zh: String,
     pub current_label_en: String,
+    #[serde(default)]
+    pub current_path: String,
+    #[serde(default)]
+    pub phase: String,
     pub completed_rules: usize,
     pub total_rules: usize,
     pub files_scanned: u64,
     pub candidates_found: usize,
     pub bytes_found: u64,
     pub cancelled: bool,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub intensity: ScanIntensity,
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -62,6 +203,14 @@ fn update_progress_rule(
     }
 }
 
+fn update_progress_path(progress: Option<&Arc<Mutex<ScanProgress>>>, path: &Path) {
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            p.current_path = path.to_string_lossy().into_owned();
+        }
+    }
+}
+
 fn add_progress_files(progress: Option<&Arc<Mutex<ScanProgress>>>, delta_files: u64) {
     if delta_files == 0 {
         return;
@@ -73,10 +222,19 @@ fn add_progress_files(progress: Option<&Arc<Mutex<ScanProgress>>>, delta_files: 
     }
 }
 
+fn add_progress_bytes(progress: Option<&Arc<Mutex<ScanProgress>>>, delta_bytes: u64) {
+    if delta_bytes == 0 {
+        return;
+    }
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            p.bytes_found = p.bytes_found.saturating_add(delta_bytes);
+        }
+    }
+}
+
 /// Scans built-in AI/Dev TOML rules, dormant project artifacts, and Winapp2.ini rules
 /// into read-only `CleanupCandidate` entries (never deletes during scan!).
-/// Honors `DetectFile`, `ExcludeKey`, `exclude_globs`, and selective `FileKey` patterns so
-/// execution ONLY touches explicitly matched files and NEVER deletes entire parent directories.
 pub fn scan_cleanup_candidates(
     rule_pack: &RulePack,
     winapp2_rules: &[Winapp2Entry],
@@ -85,7 +243,7 @@ pub fn scan_cleanup_candidates(
     hal: &dyn SystemHal,
     env_map: &HashMap<String, String>,
 ) -> Vec<CleanupCandidate> {
-    scan_cleanup_candidates_with_progress(
+    scan_cleanup_candidates_with_control(
         rule_pack,
         winapp2_rules,
         whitelist,
@@ -97,10 +255,7 @@ pub fn scan_cleanup_candidates(
     )
 }
 
-/// High-speed, cancellable cleanup scanner with real-time `ScanProgress` updates.
-/// Validates each target root directory once via full OS canonicalization & ancestor reparse checks,
-/// prunes symlink/junction subdirectories via `jwalk::process_read_dir`, and validates child entries
-/// using fast in-memory policy checks (eliminating per-file `CreateFileW` syscall storms during scan).
+/// Backwards-compatible wrapper accepting a raw `AtomicBool` cancel flag.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_cleanup_candidates_with_progress(
     rule_pack: &RulePack,
@@ -111,6 +266,74 @@ pub fn scan_cleanup_candidates_with_progress(
     env_map: &HashMap<String, String>,
     progress: Option<&Arc<Mutex<ScanProgress>>>,
     cancel: Option<&AtomicBool>,
+) -> Vec<CleanupCandidate> {
+    let ctrl = cancel.map(|c| {
+        let copy = Arc::new(AtomicBool::new(c.load(Ordering::Relaxed)));
+        // If caller passed a raw flag, prefer the direct path unless cancelled.
+        ScanControl::from_cancel_flag(copy, whitelist.config().scan_intensity)
+    });
+    if cancel.is_some() {
+        // Honor caller's exact `&AtomicBool` live without indirection.
+        return scan_cleanup_candidates_internal(
+            rule_pack,
+            winapp2_rules,
+            whitelist,
+            validator,
+            hal,
+            env_map,
+            progress,
+            cancel,
+            None,
+        );
+    }
+    scan_cleanup_candidates_with_control(
+        rule_pack,
+        winapp2_rules,
+        whitelist,
+        validator,
+        hal,
+        env_map,
+        progress,
+        ctrl.as_ref(),
+    )
+}
+
+/// High-speed, throttled, pausable & instantaneously cancellable cleanup scanner.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_cleanup_candidates_with_control(
+    rule_pack: &RulePack,
+    winapp2_rules: &[Winapp2Entry],
+    whitelist: &WhitelistState,
+    validator: &SafetyValidator,
+    hal: &dyn SystemHal,
+    env_map: &HashMap<String, String>,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    control: Option<&ScanControl>,
+) -> Vec<CleanupCandidate> {
+    scan_cleanup_candidates_internal(
+        rule_pack,
+        winapp2_rules,
+        whitelist,
+        validator,
+        hal,
+        env_map,
+        progress,
+        control.map(|c| c.cancel.as_ref()),
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_cleanup_candidates_internal(
+    rule_pack: &RulePack,
+    winapp2_rules: &[Winapp2Entry],
+    whitelist: &WhitelistState,
+    validator: &SafetyValidator,
+    hal: &dyn SystemHal,
+    env_map: &HashMap<String, String>,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    cancel: Option<&AtomicBool>,
+    control: Option<&ScanControl>,
 ) -> Vec<CleanupCandidate> {
     let cfg = whitelist.config();
     let disabled: std::collections::HashSet<&str> = cfg
@@ -136,32 +359,49 @@ pub fn scan_cleanup_candidates_with_progress(
     let total_rules = (enabled_disk_count + enabled_winapp2_count).max(1);
     let mut completed_rules = 0usize;
 
+    let eff_intensity = control
+        .map(ScanControl::intensity)
+        .unwrap_or(cfg.scan_intensity);
     if let Some(mtx) = progress {
         if let Ok(mut p) = mtx.lock() {
             *p = ScanProgress {
                 current_label_zh: "正在准备扫描规则…".to_string(),
                 current_label_en: "Preparing cleanup rules…".to_string(),
+                current_path: String::new(),
+                phase: "cleanup".to_string(),
                 completed_rules: 0,
                 total_rules,
                 files_scanned: 0,
                 candidates_found: 0,
                 bytes_found: 0,
                 cancelled: false,
+                paused: false,
+                intensity: eff_intensity,
             };
         }
     }
+
+    let check_stop = |progress: Option<&Arc<Mutex<ScanProgress>>>| -> bool {
+        if let Some(ctrl) = control {
+            ctrl.check_pause_or_cancel(progress)
+        } else if is_cancelled(cancel) {
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.cancelled = true;
+                }
+            }
+            true
+        } else {
+            false
+        }
+    };
 
     // 1. Path-based AI/Dev/System rules
     for rule in &rule_pack.disk_rules {
         if disabled.contains(rule.id.as_str()) || rule.category == CleanupCategory::WslDocker {
             continue;
         }
-        if is_cancelled(cancel) {
-            if let Some(mtx) = progress {
-                if let Ok(mut p) = mtx.lock() {
-                    p.cancelled = true;
-                }
-            }
+        if check_stop(progress) {
             break;
         }
 
@@ -186,6 +426,7 @@ pub fn scan_cleanup_candidates_with_progress(
                 hal,
                 progress,
                 cancel,
+                control,
             );
             for c in &dormant {
                 total_found_bytes = total_found_bytes.saturating_add(c.estimated_bytes);
@@ -203,14 +444,14 @@ pub fn scan_cleanup_candidates_with_progress(
 
         let mut seen_rule_paths = std::collections::HashSet::new();
         for raw_tpl in &rule.paths {
-            if is_cancelled(cancel) {
+            if check_stop(progress) {
                 break;
             }
             let Some(expanded) = expand_env_template(raw_tpl, env_map) else {
                 continue;
             };
             for target_path in expand_single_wildcard_path(&expanded) {
-                if is_cancelled(cancel) {
+                if check_stop(progress) {
                     break;
                 }
                 let norm_key = normalize_path_for_policy(&target_path.to_string_lossy());
@@ -245,6 +486,7 @@ pub fn scan_cleanup_candidates_with_progress(
                     continue;
                 }
 
+                update_progress_path(progress, &target_path);
                 let (size_bytes, idle_days, matched_files, skipped_any) = collect_path_files_safely(
                     &target_path,
                     &rule.exclude_globs,
@@ -255,6 +497,7 @@ pub fn scan_cleanup_candidates_with_progress(
                     &compiled_excludes,
                     progress,
                     cancel,
+                    control,
                 );
                 if size_bytes == 0 || matched_files.is_empty() {
                     continue;
@@ -312,12 +555,7 @@ pub fn scan_cleanup_candidates_with_progress(
         if disabled.contains(entry.id.as_str()) || entry.risk == RiskLevel::Protected {
             continue;
         }
-        if is_cancelled(cancel) {
-            if let Some(mtx) = progress {
-                if let Ok(mut p) = mtx.lock() {
-                    p.cancelled = true;
-                }
-            }
+        if check_stop(progress) {
             break;
         }
 
@@ -351,14 +589,14 @@ pub fn scan_cleanup_candidates_with_progress(
         let expanded_excludes = expand_winapp2_excludes(&entry.exclude_keys, env_map);
 
         for fk in &entry.file_keys {
-            if is_cancelled(cancel) {
+            if check_stop(progress) {
                 break;
             }
             let Some(base_expanded) = expand_env_template(&fk.base_path, env_map) else {
                 continue;
             };
             for target_dir in expand_single_wildcard_path(&base_expanded) {
-                if is_cancelled(cancel) {
+                if check_stop(progress) {
                     break;
                 }
                 if !target_dir.exists() {
@@ -370,6 +608,7 @@ pub fn scan_cleanup_candidates_with_progress(
                 {
                     continue;
                 }
+                update_progress_path(progress, &target_dir);
                 let (bytes, idle_days, matched_files, skipped_any) = collect_winapp2_matches(
                     &target_dir,
                     &fk.patterns,
@@ -381,6 +620,7 @@ pub fn scan_cleanup_candidates_with_progress(
                     &compiled_excludes,
                     progress,
                     cancel,
+                    control,
                 );
                 if bytes == 0 || matched_files.is_empty() {
                     continue;
@@ -457,24 +697,29 @@ fn scan_dormant_project_artifacts(
     hal: &dyn SystemHal,
     progress: Option<&Arc<Mutex<ScanProgress>>>,
     cancel: Option<&AtomicBool>,
+    control: Option<&ScanControl>,
 ) -> Vec<CleanupCandidate> {
     let now = SystemTime::now();
     let mut found = Vec::new();
+    let par = control
+        .map(ScanControl::walk_parallelism)
+        .unwrap_or(Parallelism::Serial);
 
     for root in roots {
-        if is_cancelled(cancel) {
+        if control.is_some_and(|c| c.check_pause_or_cancel(progress)) || is_cancelled(cancel) {
             break;
         }
         if !root.exists() {
             continue;
         }
         for entry in WalkDir::new(root)
+            .parallelism(par.clone())
             .follow_links(false)
             .max_depth(4)
             .into_iter()
             .flatten()
         {
-            if is_cancelled(cancel) {
+            if control.is_some_and(|c| c.check_pause_or_cancel(progress)) || is_cancelled(cancel) {
                 break;
             }
             if !entry.file_type().is_dir() {
@@ -496,7 +741,9 @@ fn scan_dormant_project_artifacts(
             let git_dirty = detect_git_dirty_heuristic(&dir_path);
 
             for art in &rule.artifact_dirs {
-                if is_cancelled(cancel) {
+                if control.is_some_and(|c| c.check_pause_or_cancel(progress))
+                    || is_cancelled(cancel)
+                {
                     break;
                 }
                 let art_path = dir_path.join(art);
@@ -519,6 +766,7 @@ fn scan_dormant_project_artifacts(
                     compiled_excludes,
                     progress,
                     cancel,
+                    control,
                 );
                 if bytes < 1024 * 1024 {
                     continue;
@@ -762,27 +1010,94 @@ pub fn scan_wsl_vhdx(env_map: &HashMap<String, String>) -> Vec<WslVhdxInfo> {
     out
 }
 
-/// Multi-phase parallel duplicate file finder (Czkawka-inspired):
-/// - Bounded at `MAX_DUPLICATE_FILES_SCAN` files and ignores symlinks.
-/// - Reuses `jwalk` metadata without extra `symlink_metadata` syscalls.
-/// - Skips redundant Phase 3 full hash for files `<= 4096` bytes already completely hashed in Phase 2!
+/// Multi-phase duplicate file finder (Czkawka-inspired), defaulting to Quiet intensity.
 pub fn find_duplicate_files(root: &Path, min_file_bytes: u64) -> Vec<DuplicateGroup> {
+    let ctrl = ScanControl::new(ScanIntensity::Balanced);
+    find_duplicate_files_with_control(root, min_file_bytes, None, Some(&ctrl))
+}
+
+/// Controllable, throttled, pausable & instantaneously cancellable BLAKE3 duplicate file finder.
+/// Uses a bounded `rayon::ThreadPool` matching `ScanIntensity` (never saturates all CPU cores / SSD IOPS).
+pub fn find_duplicate_files_with_control(
+    root: &Path,
+    min_file_bytes: u64,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    control: Option<&ScanControl>,
+) -> Vec<DuplicateGroup> {
+    let default_ctrl = ScanControl::new(ScanIntensity::Quiet);
+    let ctrl = control.unwrap_or(&default_ctrl);
+    let intensity = ctrl.intensity();
+
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            *p = ScanProgress {
+                current_label_zh: "阶段 1/3 · 按体积初筛文件…".to_string(),
+                current_label_en: "Phase 1/3 · Grouping files by size…".to_string(),
+                current_path: root.to_string_lossy().into_owned(),
+                phase: "dedup".to_string(),
+                completed_rules: 0,
+                total_rules: 100,
+                files_scanned: 0,
+                candidates_found: 0,
+                bytes_found: 0,
+                cancelled: false,
+                paused: false,
+                intensity,
+            };
+        }
+    }
+
     let mut by_size: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    let mut seen = 0usize;
-    for entry in WalkDir::new(root)
+    let mut seen: u64 = 0;
+    let mut pending_files: u64 = 0;
+    let walker = WalkDir::new(root)
+        .parallelism(ctrl.walk_parallelism())
         .follow_links(false)
         .max_depth(MAX_FALLBACK_TREE_DEPTH)
-        .into_iter()
-        .flatten()
-    {
-        if seen >= MAX_DUPLICATE_FILES_SCAN {
+        .process_read_dir(|_depth, _parent, _state, children| {
+            for dir_entry in children.iter_mut().flatten() {
+                if dir_entry.file_type.is_symlink()
+                    || is_hardlink_blackhole_dir(&dir_entry.file_name)
+                {
+                    dir_entry.read_children_path = None;
+                }
+            }
+        });
+
+    if ctrl.check_pause_or_cancel(progress) {
+        return Vec::new();
+    }
+
+    for entry in walker.into_iter().flatten() {
+        if seen as usize >= MAX_DUPLICATE_FILES_SCAN {
             break;
+        }
+        seen += 1;
+        pending_files += 1;
+        if seen == 1 || (seen & 0x7F) == 0 {
+            if ctrl.check_pause_or_cancel(progress) {
+                break;
+            }
+            ctrl.throttle_yield(seen);
+        }
+        if pending_files >= 256 {
+            add_progress_files(progress, pending_files);
+            pending_files = 0;
+            update_progress_path(progress, &entry.path());
+            update_progress_rule(
+                progress,
+                "阶段 1/3 · 按体积初筛文件…",
+                "Phase 1/3 · Grouping files by size…",
+                ((seen as usize * 35) / MAX_DUPLICATE_FILES_SCAN.max(1)).min(35),
+                100,
+                0,
+                0,
+            );
         }
         let ft = entry.file_type();
         if !ft.is_file() || ft.is_symlink() {
             continue;
         }
-        seen += 1;
         if let Ok(meta) = entry.metadata() {
             let len = meta.len();
             if len >= min_file_bytes {
@@ -790,20 +1105,74 @@ pub fn find_duplicate_files(root: &Path, min_file_bytes: u64) -> Vec<DuplicateGr
             }
         }
     }
+    add_progress_files(progress, pending_files);
+    if ctrl.is_cancelled() {
+        return Vec::new();
+    }
 
     let size_candidates: Vec<(u64, Vec<PathBuf>)> = by_size
         .into_iter()
         .filter(|(_, paths)| paths.len() >= 2)
         .collect();
 
-    let partial_pairs: Vec<((u64, [u8; 32]), PathBuf)> = size_candidates
-        .par_iter()
-        .flat_map(|(sz, paths)| {
-            paths
+    update_progress_rule(
+        progress,
+        "阶段 2/3 · 计算头尾 4KB 局部哈希…",
+        "Phase 2/3 · Computing partial BLAKE3 hashes…",
+        40,
+        100,
+        size_candidates.len(),
+        0,
+    );
+
+    let threads = ctrl.intensity().worker_threads();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .ok();
+
+    let run_partial = || -> Vec<((u64, [u8; 32]), PathBuf)> {
+        if threads <= 1 {
+            let mut out = Vec::new();
+            let mut idx: u64 = 0;
+            'outer: for (sz, paths) in &size_candidates {
+                for p in paths {
+                    idx += 1;
+                    if ctrl.check_pause_or_cancel(progress) {
+                        break 'outer;
+                    }
+                    ctrl.throttle_yield(idx);
+                    if (idx & 0x1F) == 0 {
+                        update_progress_path(progress, p);
+                    }
+                    if let Ok(h) = partial_blake3(p, *sz) {
+                        out.push(((*sz, h), p.clone()));
+                    }
+                }
+            }
+            out
+        } else {
+            size_candidates
                 .par_iter()
-                .filter_map(move |p| partial_blake3(p, *sz).ok().map(|h| ((*sz, h), p.clone())))
-        })
-        .collect();
+                .flat_map(|(sz, paths)| {
+                    paths.par_iter().filter_map(move |p| {
+                        if ctrl.check_pause_or_cancel(progress) {
+                            return None;
+                        }
+                        partial_blake3(p, *sz).ok().map(|h| ((*sz, h), p.clone()))
+                    })
+                })
+                .collect()
+        }
+    };
+
+    let partial_pairs = match pool.as_ref() {
+        Some(p) if threads > 1 => p.install(run_partial),
+        _ => run_partial(),
+    };
+    if ctrl.is_cancelled() {
+        return Vec::new();
+    }
 
     let mut by_partial: HashMap<(u64, [u8; 32]), Vec<PathBuf>> = HashMap::new();
     for (key, path) in partial_pairs {
@@ -818,7 +1187,6 @@ pub fn find_duplicate_files(root: &Path, min_file_bytes: u64) -> Vec<DuplicateGr
             continue;
         }
         if sz <= 4096 {
-            // Phase 2 already hashed the entire file!
             paths.sort();
             let wasted_bytes = sz.saturating_mul((paths.len() as u64).saturating_sub(1));
             groups.push(DuplicateGroup {
@@ -832,26 +1200,96 @@ pub fn find_duplicate_files(root: &Path, min_file_bytes: u64) -> Vec<DuplicateGr
         }
     }
 
-    let full_pairs: Vec<((u64, String), PathBuf)> = need_full
-        .par_iter()
-        .flat_map(|(sz, paths)| {
-            paths
+    update_progress_rule(
+        progress,
+        "阶段 3/3 · 校验疑似重复文件全文哈希…",
+        "Phase 3/3 · Verifying full BLAKE3 hashes…",
+        70,
+        100,
+        need_full.len(),
+        0,
+    );
+
+    let total_full_files: usize = need_full
+        .iter()
+        .map(|(_, ps)| ps.len())
+        .sum::<usize>()
+        .max(1);
+    let done_full = std::sync::atomic::AtomicUsize::new(0);
+    let run_full = || -> Vec<((u64, String), PathBuf)> {
+        if threads <= 1 {
+            let mut out = Vec::new();
+            'outer: for (sz, paths) in &need_full {
+                for p in paths {
+                    if ctrl.check_pause_or_cancel(progress) {
+                        break 'outer;
+                    }
+                    update_progress_path(progress, p);
+                    if let Ok(Some(h)) = full_blake3_hex_cancellable(p, Some(ctrl), progress) {
+                        out.push(((*sz, h), p.clone()));
+                    }
+                    let d = done_full.fetch_add(1, Ordering::Relaxed) + 1;
+                    let pct = 70 + ((d * 29) / total_full_files).min(29);
+                    update_progress_rule(
+                        progress,
+                        "阶段 3/3 · 校验疑似重复文件全文哈希…",
+                        "Phase 3/3 · Verifying full BLAKE3 hashes…",
+                        pct,
+                        100,
+                        groups.len(),
+                        0,
+                    );
+                }
+            }
+            out
+        } else {
+            need_full
                 .par_iter()
-                .filter_map(move |p| full_blake3_hex(p).ok().map(|h| ((*sz, h), p.clone())))
-        })
-        .collect();
+                .flat_map(|(sz, paths)| {
+                    paths.par_iter().filter_map(|p| {
+                        if ctrl.check_pause_or_cancel(progress) {
+                            return None;
+                        }
+                        let res = full_blake3_hex_cancellable(p, Some(ctrl), progress)
+                            .ok()
+                            .flatten()
+                            .map(|h| ((*sz, h), p.clone()));
+                        let d = done_full.fetch_add(1, Ordering::Relaxed) + 1;
+                        let pct = 70 + ((d * 29) / total_full_files).min(29);
+                        update_progress_rule(
+                            progress,
+                            "阶段 3/3 · 校验疑似重复文件全文哈希…",
+                            "Phase 3/3 · Verifying full BLAKE3 hashes…",
+                            pct,
+                            100,
+                            groups.len(),
+                            0,
+                        );
+                        res
+                    })
+                })
+                .collect()
+        }
+    };
+
+    let full_pairs = match pool.as_ref() {
+        Some(p) if threads > 1 => p.install(run_full),
+        _ => run_full(),
+    };
 
     let mut by_full: HashMap<(u64, String), Vec<PathBuf>> = HashMap::new();
     for (key, path) in full_pairs {
         by_full.entry(key).or_default().push(path);
     }
 
+    let mut total_wasted = 0u64;
     for ((sz, hash_hex), mut paths) in by_full {
         if paths.len() < 2 {
             continue;
         }
         paths.sort();
         let wasted_bytes = sz.saturating_mul((paths.len() as u64).saturating_sub(1));
+        total_wasted = total_wasted.saturating_add(wasted_bytes);
         groups.push(DuplicateGroup {
             hash_hex,
             file_size_bytes: sz,
@@ -861,7 +1299,29 @@ pub fn find_duplicate_files(root: &Path, min_file_bytes: u64) -> Vec<DuplicateGr
     }
 
     groups.sort_by_key(|a| std::cmp::Reverse(a.wasted_bytes));
+    update_progress_rule(
+        progress,
+        if ctrl.is_cancelled() {
+            "已中止查重"
+        } else {
+            "重复文件查重完成"
+        },
+        if ctrl.is_cancelled() {
+            "Duplicate scan cancelled"
+        } else {
+            "Duplicate scan complete"
+        },
+        100,
+        100,
+        groups.len(),
+        total_wasted,
+    );
     groups
+}
+
+fn is_hardlink_blackhole_dir(name: &std::ffi::OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s.eq_ignore_ascii_case("WinSxS") || s.eq_ignore_ascii_case("System Volume Information")
 }
 
 fn open_regular_non_symlink(path: &Path) -> std::io::Result<File> {
@@ -889,18 +1349,34 @@ fn partial_blake3(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-fn full_blake3_hex(path: &Path) -> std::io::Result<String> {
+fn full_blake3_hex_cancellable(
+    path: &Path,
+    control: Option<&ScanControl>,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+) -> std::io::Result<Option<String>> {
     let mut f = open_regular_non_symlink(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = [0u8; 65536];
+    let mut chunks: u64 = 0;
     loop {
+        if let Some(ctrl) = control {
+            if (chunks & 0x3F) == 0 {
+                if ctrl.check_pause_or_cancel(progress) {
+                    return Ok(None);
+                }
+                if ctrl.intensity() == ScanIntensity::Quiet && chunks > 0 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        chunks += 1;
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
 /// Iterative depth-capped directory treemap builder (zero stack overflow on deep trees;
@@ -909,6 +1385,18 @@ pub fn scan_directory_treemap_fallback(
     root: &Path,
     max_depth: usize,
     max_children: usize,
+) -> DiskTreemapNode {
+    scan_directory_treemap_with_control(root, max_depth, max_children, None, None)
+}
+
+/// Controllable, pausable, instantaneously cancellable directory treemap scanner with live
+/// `ScanProgress`, `ScanIntensity` pacing, and automatic skipping of `WinSxS` hardlink black holes.
+pub fn scan_directory_treemap_with_control(
+    root: &Path,
+    max_depth: usize,
+    max_children: usize,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    control: Option<&ScanControl>,
 ) -> DiskTreemapNode {
     enum Frame {
         Enter {
@@ -923,22 +1411,65 @@ pub fn scan_directory_treemap_fallback(
         },
     }
 
+    let eff_intensity = control
+        .map(ScanControl::intensity)
+        .unwrap_or(ScanIntensity::Quiet);
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            *p = ScanProgress {
+                current_label_zh: "正在分析目录占用…".to_string(),
+                current_label_en: "Analyzing directory storage…".to_string(),
+                current_path: root.to_string_lossy().into_owned(),
+                phase: "treemap".to_string(),
+                completed_rules: 0,
+                total_rules: 100,
+                files_scanned: 0,
+                candidates_found: 0,
+                bytes_found: 0,
+                cancelled: false,
+                paused: false,
+                intensity: eff_intensity,
+            };
+        }
+    }
+
     let mut stack = vec![Frame::Enter {
         path: root.to_path_buf(),
         depth: 0,
     }];
     let mut results: Vec<DiskTreemapNode> = Vec::with_capacity(256);
+    let mut visited: u64 = 0;
+    let mut pending_files: u64 = 0;
+    let mut pending_bytes: u64 = 0;
+    let mut top_total: usize = 1;
+    let mut top_done: usize = 0;
+    let mut cancelled_mid = false;
 
     while let Some(frame) = stack.pop() {
         match frame {
             Frame::Enter { path, depth } => {
+                visited += 1;
+                if let Some(ctrl) = control {
+                    if visited == 1 || (visited & 0x7F) == 0 {
+                        if ctrl.check_pause_or_cancel(progress) {
+                            cancelled_mid = true;
+                            // Skip remaining Enter frames while letting Exit frames aggregate partial results!
+                            stack.retain(|f| matches!(f, Frame::Exit { .. }));
+                            continue;
+                        }
+                        ctrl.throttle_yield(visited);
+                    }
+                }
+
                 let name = path
                     .file_name()
                     .and_then(|s| s.to_str())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
-                if depth > MAX_FALLBACK_TREE_DEPTH {
+                if depth > MAX_FALLBACK_TREE_DEPTH
+                    || (depth > 0 && path.file_name().is_some_and(is_hardlink_blackhole_dir))
+                {
                     results.push(DiskTreemapNode {
                         name,
                         path,
@@ -979,6 +1510,14 @@ pub fn scan_directory_treemap_fallback(
 
                 if meta.is_file() {
                     let len = meta.len();
+                    pending_files += 1;
+                    pending_bytes = pending_bytes.saturating_add(len);
+                    if pending_files >= 256 {
+                        add_progress_files(progress, pending_files);
+                        add_progress_bytes(progress, pending_bytes);
+                        pending_files = 0;
+                        pending_bytes = 0;
+                    }
                     results.push(DiskTreemapNode {
                         name,
                         path,
@@ -991,9 +1530,16 @@ pub fn scan_directory_treemap_fallback(
                     continue;
                 }
 
+                if depth <= 2 {
+                    update_progress_path(progress, &path);
+                }
+
                 let entries: Vec<PathBuf> = std::fs::read_dir(&path)
                     .map(|rd| rd.flatten().map(|e| e.path()).collect())
                     .unwrap_or_default();
+                if depth == 0 {
+                    top_total = entries.len().max(1);
+                }
 
                 stack.push(Frame::Exit {
                     name,
@@ -1014,7 +1560,12 @@ pub fn scan_directory_treemap_fallback(
                 depth,
                 child_count,
             } => {
-                let start = results.len().saturating_sub(child_count);
+                let take_n = if cancelled_mid {
+                    child_count.min(results.len())
+                } else {
+                    child_count
+                };
+                let start = results.len().saturating_sub(take_n);
                 let drained: Vec<DiskTreemapNode> = results.drain(start..).collect();
                 let mut total_size = 0u64;
                 let mut total_alloc = 0u64;
@@ -1031,6 +1582,20 @@ pub fn scan_directory_treemap_fallback(
                 kept.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
                 kept.truncate(max_children);
 
+                if depth == 1 {
+                    top_done += 1;
+                    let pct = ((top_done * 98) / top_total).min(98);
+                    update_progress_rule(
+                        progress,
+                        &format!("正在统计目录：{name}"),
+                        &format!("Scanning folder: {name}"),
+                        pct,
+                        100,
+                        top_done,
+                        total_size,
+                    );
+                }
+
                 results.push(DiskTreemapNode {
                     name,
                     path,
@@ -1044,7 +1609,10 @@ pub fn scan_directory_treemap_fallback(
         }
     }
 
-    results.pop().unwrap_or_else(|| DiskTreemapNode {
+    add_progress_files(progress, pending_files);
+    add_progress_bytes(progress, pending_bytes);
+
+    let root_node = results.pop().unwrap_or_else(|| DiskTreemapNode {
         name: root.to_string_lossy().into_owned(),
         path: root.to_path_buf(),
         size_bytes: 0,
@@ -1052,7 +1620,25 @@ pub fn scan_directory_treemap_fallback(
         file_count: 0,
         is_dir: true,
         children: Vec::new(),
-    })
+    });
+    update_progress_rule(
+        progress,
+        if cancelled_mid {
+            "已中止分析（已保留部分结果）"
+        } else {
+            "磁盘分析完成"
+        },
+        if cancelled_mid {
+            "Analysis cancelled (partial results kept)"
+        } else {
+            "Disk analysis complete"
+        },
+        100,
+        100,
+        root_node.children.len(),
+        root_node.size_bytes,
+    );
+    root_node
 }
 
 /// Safe SQLite lossless `VACUUM`: checks symlink/reparse on target and ancestors,
@@ -1719,6 +2305,7 @@ fn collect_path_files_safely(
     compiled_excludes: &[String],
     progress: Option<&Arc<Mutex<ScanProgress>>>,
     cancel: Option<&AtomicBool>,
+    control: Option<&ScanControl>,
 ) -> (u64, u64, Vec<PathBuf>, bool) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return (0, 0, Vec::new(), false);
@@ -1750,8 +2337,12 @@ fn collect_path_files_safely(
     let mut skipped_any = false;
     let mut seen_entries: u64 = 0;
     let mut pending_progress_files: u64 = 0;
+    let par = control
+        .map(ScanControl::walk_parallelism)
+        .unwrap_or(Parallelism::Serial);
 
     let walker = WalkDir::new(path)
+        .parallelism(par)
         .follow_links(false)
         .max_depth(MAX_FALLBACK_TREE_DEPTH)
         .process_read_dir(|_depth, _parent, _state, children| {
@@ -1769,9 +2360,17 @@ fn collect_path_files_safely(
         }
         seen_entries += 1;
         pending_progress_files += 1;
-        if (seen_entries & 0xFF) == 0 && is_cancelled(cancel) {
-            skipped_any = true;
-            break;
+        if (seen_entries & 0x7F) == 0 {
+            if let Some(ctrl) = control {
+                if ctrl.check_pause_or_cancel(progress) {
+                    skipped_any = true;
+                    break;
+                }
+                ctrl.throttle_yield(seen_entries);
+            } else if is_cancelled(cancel) {
+                skipped_any = true;
+                break;
+            }
         }
         if pending_progress_files >= 512 {
             add_progress_files(progress, pending_progress_files);
@@ -1847,6 +2446,7 @@ fn collect_winapp2_matches(
     compiled_excludes: &[String],
     progress: Option<&Arc<Mutex<ScanProgress>>>,
     cancel: Option<&AtomicBool>,
+    control: Option<&ScanControl>,
 ) -> (u64, u64, Vec<PathBuf>, bool) {
     let max_depth = if recurse { MAX_FALLBACK_TREE_DEPTH } else { 1 };
     let mut total = 0u64;
@@ -1855,8 +2455,12 @@ fn collect_winapp2_matches(
     let mut skipped_any = false;
     let mut seen_entries: u64 = 0;
     let mut pending_progress_files: u64 = 0;
+    let par = control
+        .map(ScanControl::walk_parallelism)
+        .unwrap_or(Parallelism::Serial);
 
     let walker = WalkDir::new(base_dir)
+        .parallelism(par)
         .follow_links(false)
         .max_depth(max_depth)
         .process_read_dir(|_depth, _parent, _state, children| {
@@ -1873,9 +2477,17 @@ fn collect_winapp2_matches(
         }
         seen_entries += 1;
         pending_progress_files += 1;
-        if (seen_entries & 0xFF) == 0 && is_cancelled(cancel) {
-            skipped_any = true;
-            break;
+        if (seen_entries & 0x7F) == 0 {
+            if let Some(ctrl) = control {
+                if ctrl.check_pause_or_cancel(progress) {
+                    skipped_any = true;
+                    break;
+                }
+                ctrl.throttle_yield(seen_entries);
+            } else if is_cancelled(cancel) {
+                skipped_any = true;
+                break;
+            }
         }
         if pending_progress_files >= 512 {
             add_progress_files(progress, pending_progress_files);

@@ -44,6 +44,8 @@ fn sample_proc(pid: u32, ppid: u32, ct: u64, name: &str, cmd: &str, ram_mb: u64)
         has_visible_window: false,
         signature_status: SignatureStatus::Unknown,
         is_elevated: false,
+        is_protected: false,
+        parent_name: None,
     }
 }
 
@@ -1439,4 +1441,175 @@ disabled_rule_ids = []
         wl.failure_reason()
     );
     assert!(wl.config().check_updates_on_startup);
+}
+
+#[test]
+fn v2_0_scan_control_throttles_and_cancels_treemap_and_dedup() {
+    use std::sync::Mutex;
+    use uuei_domain::disk::{
+        find_duplicate_files_with_control, scan_directory_treemap_with_control, ScanControl,
+        ScanProgress,
+    };
+    use uuei_domain::types::ScanIntensity;
+
+    let tmp = TempDir::new().unwrap();
+    let sub = tmp.path().join("payload");
+    std::fs::create_dir_all(&sub).unwrap();
+    let content = vec![0xABu8; 8192];
+    std::fs::write(sub.join("dup_a.bin"), &content).unwrap();
+    std::fs::write(sub.join("dup_b.bin"), &content).unwrap();
+    std::fs::write(sub.join("unique.bin"), vec![0xCDu8; 4096]).unwrap();
+
+    // 1. Quiet mode completes treemap & dedup cleanly with live progress
+    let ctrl = ScanControl::new(ScanIntensity::Quiet);
+    let progress = Arc::new(Mutex::new(ScanProgress::default()));
+    let tree = scan_directory_treemap_with_control(tmp.path(), 4, 32, Some(&progress), Some(&ctrl));
+    assert!(tree.size_bytes >= 8192 * 2 + 4096);
+    assert!(!progress.lock().unwrap().cancelled);
+
+    let dedup_progress = Arc::new(Mutex::new(ScanProgress::default()));
+    let dups =
+        find_duplicate_files_with_control(tmp.path(), 1024, Some(&dedup_progress), Some(&ctrl));
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0].paths.len(), 2);
+    assert_eq!(dups[0].wasted_bytes, 8192);
+
+    // 2. Instant cancel aborts both treemap & dedup immediately
+    ctrl.request_cancel();
+    let cancel_prog = Arc::new(Mutex::new(ScanProgress::default()));
+    let _partial =
+        scan_directory_treemap_with_control(tmp.path(), 4, 32, Some(&cancel_prog), Some(&ctrl));
+    assert!(cancel_prog.lock().unwrap().cancelled);
+
+    let cancel_dedup_prog = Arc::new(Mutex::new(ScanProgress::default()));
+    let cancelled_dups =
+        find_duplicate_files_with_control(tmp.path(), 1024, Some(&cancel_dedup_prog), Some(&ctrl));
+    assert!(cancelled_dups.is_empty());
+    assert!(cancel_dedup_prog.lock().unwrap().cancelled);
+}
+
+#[test]
+fn v2_0_shadow_radar_exposes_transparent_4_dim_score_breakdown() {
+    let now = Utc::now();
+    let mut graph = ProcessLineageGraph::new();
+    let parent = sample_proc(5000, 100, 10_000, "Cursor.exe", "Cursor.exe", 512);
+    let child = sample_proc(
+        5001,
+        5000,
+        20_000,
+        "node.exe",
+        "node.exe C:\\Users\\uuei\\.cursor\\mcp-server-filesystem\\index.js --stdio",
+        640,
+    );
+
+    graph.reconcile_snapshot(&[parent, child.clone()], now - Duration::seconds(600));
+    // Parent exits, child lingers orphaned!
+    graph.reconcile_snapshot(std::slice::from_ref(&child), now - Duration::seconds(300));
+
+    let pack = RulePack::builtin();
+    let validator = SafetyValidator::new(&pack, HashMap::new());
+    let cfg = UueiPulseConfig::default();
+    let excluded = cfg.whitelist.normalized_process_set();
+
+    let findings = scan_shadow_processes(
+        &[child],
+        &graph,
+        &pack.shadow_signatures,
+        &cfg.governor,
+        &validator,
+        &excluded,
+        now,
+    );
+    assert_eq!(findings.len(), 1);
+    let f = &findings[0];
+    assert!(f.score_orphan > 0, "orphan dimension must be scored");
+    assert!(
+        f.score_signature > 0,
+        "AI/MCP signature dimension must be scored"
+    );
+    let sum = (f.score_orphan as u16
+        + f.score_signature as u16
+        + f.score_behavior as u16
+        + f.score_resource as u16)
+        .min(100) as u8;
+    assert_eq!(sum, f.score, "4-dim breakdown must sum to total score");
+}
+
+#[test]
+fn v2_0_trim_single_process_blocks_protected_and_trims_user_app() {
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths {
+        data_dir: tmp.path().to_path_buf(),
+        config_file: tmp.path().join("uuei-pulse.toml"),
+        audit_log_file: tmp.path().join("audit.jsonl"),
+        is_portable: true,
+    };
+    let hal = Arc::new(MockSystemHal::with_realistic_sample());
+    let rt = GovernorRuntime::new(hal, paths, false);
+
+    // Protected Windows critical process MUST be rejected!
+    let protected_res = rt.handle_command(IpcCommand::TrimSingleProcess {
+        identity: uuei_domain::types::ProcessIdentity {
+            pid: 512,
+            creation_time_100ns: 1,
+            normalized_image_path: r"C:\Windows\System32\csrss.exe".to_string(),
+        },
+        process_name: "csrss.exe".to_string(),
+    });
+    match protected_res {
+        IpcResult::Execution(rep) => {
+            assert_eq!(rep.succeeded, 0, "csrss.exe must never be trimmed");
+            assert!(rep.blocked >= 1, "csrss.exe trim must be blocked");
+        }
+        IpcResult::Error { .. } => {}
+        other => panic!("unexpected result for protected process trim: {other:?}"),
+    }
+
+    // Normal user application from realistic sample must succeed cleanly!
+    let procs = match rt.handle_command(IpcCommand::ListProcesses) {
+        IpcResult::Processes(p) => p,
+        other => panic!("expected processes, got {other:?}"),
+    };
+    let user_app = procs
+        .iter()
+        .find(|p| !p.is_protected)
+        .expect("sample must contain non-protected user app");
+    let ok_res = rt.handle_command(IpcCommand::TrimSingleProcess {
+        identity: user_app.identity(),
+        process_name: user_app.name.clone(),
+    });
+    match ok_res {
+        IpcResult::Execution(rep) => {
+            assert_eq!(rep.succeeded, 1, "user app single trim should succeed");
+        }
+        other => panic!("expected Execution report, got {other:?}"),
+    }
+}
+
+#[test]
+fn v2_0_config_defaults_and_invalid_bezier_rejected() {
+    use uuei_domain::types::{GlassMode, ScanIntensity, UiTheme};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("v1_1.toml");
+    std::fs::write(
+        &cfg_path,
+        "schema_version = 1\nlanguage = \"zh_cn\"\nui_mode = \"simple\"\nportable_mode = true\ncheck_updates_on_startup = true\n\n[whitelist]\nexcluded_processes = []\nexcluded_paths = []\ndisabled_rule_ids = []\n",
+    )
+    .unwrap();
+    let wl = WhitelistState::load_fail_closed(&cfg_path);
+    assert!(wl.is_healthy(), "v1.1 config must load cleanly into v2.0");
+    assert_eq!(wl.config().theme, UiTheme::Light);
+    assert_eq!(wl.config().glass_mode, GlassMode::Refract);
+    assert_eq!(wl.config().scan_intensity, ScanIntensity::Quiet);
+    assert_eq!(wl.config().bento_order.len(), 4);
+
+    let mut bad = UueiPulseConfig {
+        bezier_easing: [1.5, 0.5, 0.5, 1.0], // x1 > 1.0 invalid!
+        ..UueiPulseConfig::default()
+    };
+    assert!(bad.validate().is_err());
+
+    bad.bezier_easing = [f32::NAN, 0.5, 0.5, 1.0];
+    assert!(bad.validate().is_err());
 }

@@ -23,9 +23,10 @@ use std::time::{Duration, Instant};
 use uuei_domain::audit::{AuditJournal, AuditRecord};
 use uuei_domain::config::{AppPaths, UueiPulseConfig, WhitelistState};
 use uuei_domain::disk::{
-    execute_validated_plan_with_tracker, find_duplicate_files,
-    scan_cleanup_candidates_with_progress, scan_directory_treemap_fallback, scan_wsl_vhdx,
-    ScanProgress,
+    execute_validated_plan_with_tracker, find_duplicate_files, find_duplicate_files_with_control,
+    scan_cleanup_candidates_with_control, scan_cleanup_candidates_with_progress,
+    scan_directory_treemap_fallback, scan_directory_treemap_with_control, scan_wsl_vhdx,
+    ScanControl, ScanProgress,
 };
 use uuei_domain::governor::EcoQoSTracker;
 use uuei_domain::lineage::{scan_shadow_processes, ProcessLineageGraph};
@@ -511,11 +512,16 @@ impl GovernorRuntime {
             IpcCommand::RecoverFromFailClosed(new_cfg) => self.cmd_update_config(new_cfg, true),
             IpcCommand::ListProcesses => match self.list_processes_cached(false) {
                 Ok(mut procs) => {
+                    let now = Utc::now();
                     {
                         if let Ok(mut inner) = self.state.lock() {
                             let (_, visible, _) = self.resolve_ui_context(&inner);
                             Self::enrich_visible_windows(&mut procs, visible.as_ref());
-                            inner.lineage.reconcile_snapshot(&procs, Utc::now());
+                            inner.lineage.reconcile_snapshot(&procs, now);
+                            for p in &mut procs {
+                                p.is_protected = self.validator.is_protected_process_name(&p.name);
+                                p.parent_name = inner.lineage.parent_display_name(p, now);
+                            }
                         }
                     }
                     if let Ok(trk) = self.eco_tracker.lock() {
@@ -538,6 +544,22 @@ impl GovernorRuntime {
             },
             IpcCommand::ScanShadowProcesses => self.cmd_scan_shadow(redact_cross_user_cmdlines),
             IpcCommand::TrimMemory { mode, dry_run } => self.cmd_trim_memory(mode, dry_run),
+            IpcCommand::TrimSingleProcess {
+                identity,
+                process_name,
+            } => {
+                let plan = ExecutionPlan {
+                    plan_id: format!("trim-proc-{}", identity.pid),
+                    created_at: Utc::now(),
+                    dry_run: false,
+                    automated: false,
+                    actions: vec![PlanAction::TrimProcessWorkingSet {
+                        identity,
+                        process_name,
+                    }],
+                };
+                self.cmd_execute_plan(plan, peer)
+            }
             IpcCommand::SetEcoQoSEnabled(enabled) => self.cmd_set_eco_qos(enabled),
             IpcCommand::RestoreAllProcesses => {
                 let count = self.restore_all_managed();
@@ -579,6 +601,7 @@ impl GovernorRuntime {
                     Err(e) => err_res("FILE_LOCK_QUERY_FAILED", e.to_string()),
                 }
             }
+            IpcCommand::ListLocalDrives => IpcResult::Drives(self.hal.list_local_drives()),
             IpcCommand::ScanWslVhdx => IpcResult::WslVhdx(scan_wsl_vhdx(&self.env_map)),
             IpcCommand::ListStorageSense => match self.hal.list_storage_sense_handlers() {
                 Ok(items) => IpcResult::StorageSense(items),
@@ -990,6 +1013,73 @@ impl GovernorRuntime {
         IpcResult::CleanupCandidates(candidates)
     }
 
+    /// Runs cleanup scan with full ScanControl (throttling, low-IO priority, pause, instant cancel).
+    pub fn scan_cleanup_with_control(
+        &self,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> IpcResult {
+        let _io_guard = (control.intensity() == uuei_domain::types::ScanIntensity::Quiet)
+            .then(uuei_sys::BackgroundIoGuard::enter);
+        let (wl, winapp2) = {
+            let Ok(inner) = self.state.lock() else {
+                return err_res("LOCK_ERROR", "State lock poisoned");
+            };
+            (inner.whitelist.clone(), inner.winapp2_rules.clone())
+        };
+        let candidates = scan_cleanup_candidates_with_control(
+            &self.rule_pack,
+            &winapp2,
+            &wl,
+            &self.validator,
+            self.hal.as_ref(),
+            &self.env_map,
+            progress,
+            Some(control),
+        );
+        IpcResult::CleanupCandidates(candidates)
+    }
+
+    /// Runs controllable, pausable, instantaneously cancellable treemap scan.
+    pub fn scan_treemap_with_control(
+        &self,
+        root: &std::path::Path,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(root) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        let _io_guard = (control.intensity() == uuei_domain::types::ScanIntensity::Quiet)
+            .then(uuei_sys::BackgroundIoGuard::enter);
+        if let Ok(Some(mft_tree)) = self
+            .hal
+            .scan_volume_mft_cancellable(root, Some(control.cancel.as_ref()))
+        {
+            return IpcResult::DiskTreemap(mft_tree);
+        }
+        let tree = scan_directory_treemap_with_control(root, 4, 64, progress, Some(control));
+        IpcResult::DiskTreemap(tree)
+    }
+
+    /// Runs controllable, throttled, pausable, instantaneously cancellable BLAKE3 duplicate scan.
+    pub fn find_duplicates_with_control(
+        &self,
+        root: &std::path::Path,
+        min_bytes: u64,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(root) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        let _io_guard = (control.intensity() == uuei_domain::types::ScanIntensity::Quiet)
+            .then(uuei_sys::BackgroundIoGuard::enter);
+        let groups =
+            find_duplicate_files_with_control(root, min_bytes.max(1), progress, Some(control));
+        IpcResult::Duplicates(groups)
+    }
+
     fn cmd_execute_plan(&self, plan: ExecutionPlan, peer: PeerCredentials) -> IpcResult {
         let now = Utc::now();
         let has_purge = !plan.dry_run
@@ -1129,6 +1219,7 @@ fn is_allowed_for_non_elevated_peer(cmd: &IpcCommand) -> bool {
         | IpcCommand::ReportUiContext { .. }
         | IpcCommand::ListProcesses
         | IpcCommand::ScanShadowProcesses
+        | IpcCommand::ListLocalDrives
         | IpcCommand::ListStorageSense
         | IpcCommand::ScanWslVhdx
         | IpcCommand::ScanCleanupCandidates
@@ -1366,8 +1457,34 @@ impl InteractiveDiskExecutor {
         IpcResult::CleanupCandidates(candidates)
     }
 
+    pub fn scan_cleanup_with_control(
+        &self,
+        whitelist: &WhitelistState,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> IpcResult {
+        let _io_guard = (control.intensity() == uuei_domain::types::ScanIntensity::Quiet)
+            .then(uuei_sys::BackgroundIoGuard::enter);
+        let winapp2 = load_winapp2_rules(whitelist.config().cleanup.winapp2_path.as_deref());
+        let candidates = scan_cleanup_candidates_with_control(
+            &self.rule_pack,
+            &winapp2,
+            whitelist,
+            &self.validator,
+            self.hal.as_ref(),
+            &self.env_map,
+            progress,
+            Some(control),
+        );
+        IpcResult::CleanupCandidates(candidates)
+    }
+
     pub fn scan_wsl_vhdx(&self) -> IpcResult {
         IpcResult::WslVhdx(scan_wsl_vhdx(&self.env_map))
+    }
+
+    pub fn list_local_drives(&self) -> IpcResult {
+        IpcResult::Drives(self.hal.list_local_drives())
     }
 
     pub fn execute_disk_plan(&self, plan: &ExecutionPlan, whitelist: &WhitelistState) -> IpcResult {
@@ -1401,11 +1518,57 @@ impl InteractiveDiskExecutor {
         IpcResult::DiskTreemap(scan_directory_treemap_fallback(root, 4, 64))
     }
 
+    pub fn scan_treemap_with_control(
+        &self,
+        root: &std::path::Path,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(root) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        let _io_guard = (control.intensity() == uuei_domain::types::ScanIntensity::Quiet)
+            .then(uuei_sys::BackgroundIoGuard::enter);
+        if let Ok(Some(mft_tree)) = self
+            .hal
+            .scan_volume_mft_cancellable(root, Some(control.cancel.as_ref()))
+        {
+            return IpcResult::DiskTreemap(mft_tree);
+        }
+        IpcResult::DiskTreemap(scan_directory_treemap_with_control(
+            root,
+            4,
+            64,
+            progress,
+            Some(control),
+        ))
+    }
+
     pub fn find_duplicates(&self, root: &std::path::Path, min_bytes: u64) -> IpcResult {
         if let Err(v) = SafetyValidator::validate_path_syntax(root) {
             return err_res("INVALID_PATH", v.to_string());
         }
         IpcResult::Duplicates(find_duplicate_files(root, min_bytes.max(1)))
+    }
+
+    pub fn find_duplicates_with_control(
+        &self,
+        root: &std::path::Path,
+        min_bytes: u64,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> IpcResult {
+        if let Err(v) = SafetyValidator::validate_path_syntax(root) {
+            return err_res("INVALID_PATH", v.to_string());
+        }
+        let _io_guard = (control.intensity() == uuei_domain::types::ScanIntensity::Quiet)
+            .then(uuei_sys::BackgroundIoGuard::enter);
+        IpcResult::Duplicates(find_duplicate_files_with_control(
+            root,
+            min_bytes.max(1),
+            progress,
+            Some(control),
+        ))
     }
 
     pub fn find_file_locks(&self, path: &std::path::Path) -> IpcResult {

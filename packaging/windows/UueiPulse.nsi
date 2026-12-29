@@ -8,7 +8,7 @@
   !define TARGET_DIR "..\..\target\x86_64-pc-windows-msvc\release"
 !endif
 !ifndef VERSION
-  !define VERSION "1.1.0"
+  !define VERSION "2.0.0"
 !endif
 
 Name "UueiPulse by uuei"

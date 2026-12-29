@@ -405,20 +405,49 @@ pub fn enumerate_processes(vram_by_pid: &HashMap<u32, u64>) -> anyhow::Result<Ve
                 cmdline = query_process_cmdline(&handle, &mut cmd_scratch);
                 is_elevated = query_process_elevated(&handle);
 
-                // SAFETY: Zero-initialized PROCESS_MEMORY_COUNTERS_EX.
-                let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { core::mem::zeroed() };
-                pmc.cb = core::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
-                // SAFETY: Layout-compatible prefix of PROCESS_MEMORY_COUNTERS.
+                // Exact Windows 10 1803+ PROCESS_MEMORY_COUNTERS_EX2 layout so we read TRUE physical
+                // PrivateWorkingSetSize (matching Task Manager), never virtual commit `PrivateUsage`
+                // which previously inflated svchost.exe / GPU processes to 80+ GiB!
+                #[repr(C)]
+                struct ProcessMemoryCountersEx2 {
+                    base: PROCESS_MEMORY_COUNTERS_EX,
+                    private_working_set_size: usize,
+                    shared_commit_usage: u64,
+                }
+                // SAFETY: Zero-initialized PROCESS_MEMORY_COUNTERS_EX2.
+                let mut pmc2: ProcessMemoryCountersEx2 = unsafe { core::mem::zeroed() };
+                pmc2.base.cb = core::mem::size_of::<ProcessMemoryCountersEx2>() as u32;
+                // SAFETY: Layout-compatible extended PROCESS_MEMORY_COUNTERS_EX2.
                 if unsafe {
                     GetProcessMemoryInfo(
                         handle.as_raw(),
-                        (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-                        pmc.cb,
+                        (&mut pmc2 as *mut ProcessMemoryCountersEx2).cast(),
+                        pmc2.base.cb,
                     )
                 } != 0
                 {
-                    private_ws = pmc.PrivateUsage as u64;
-                    ws = pmc.WorkingSetSize as u64;
+                    ws = pmc2.base.WorkingSetSize as u64;
+                    let pws = pmc2.private_working_set_size as u64;
+                    private_ws = if pws > 0 {
+                        pws
+                    } else {
+                        ws.min(pmc2.base.PrivateUsage as u64)
+                    };
+                } else {
+                    // Fallback for pre-1803 Windows: cap PrivateUsage by physical WorkingSetSize.
+                    let mut pmc: PROCESS_MEMORY_COUNTERS_EX = unsafe { core::mem::zeroed() };
+                    pmc.cb = core::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                    if unsafe {
+                        GetProcessMemoryInfo(
+                            handle.as_raw(),
+                            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                            pmc.cb,
+                        )
+                    } != 0
+                    {
+                        ws = pmc.WorkingSetSize as u64;
+                        private_ws = ws.min(pmc.PrivateUsage as u64);
+                    }
                 }
 
                 // SAFETY: Zero-initialized IO_COUNTERS.
@@ -476,6 +505,8 @@ pub fn enumerate_processes(vram_by_pid: &HashMap<u32, u64>) -> anyhow::Result<Ve
             has_visible_window: visible_pids.contains(&pid),
             signature_status: SignatureStatus::Unknown,
             is_elevated,
+            is_protected: false,
+            parent_name: None,
         });
 
         // SAFETY: Advances ToolHelp enumeration.
