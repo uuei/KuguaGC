@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/uuei-pulse.svg" alt="UueiPulse Logo" width="110" />
+  <img src="assets/uuei-pulse.png" alt="UueiPulse Avatar" width="110" />
 </p>
 
 <h1 align="center">UueiPulse</h1>

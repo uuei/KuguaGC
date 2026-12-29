@@ -33,39 +33,83 @@ use uuei_domain::types::{
 };
 use uuei_domain::{APP_AUTHOR, APP_NAME};
 use uuei_ipc::{IpcClient, IpcCommand, IpcResult};
-use uuei_service::GovernorRuntime;
+use uuei_service::{merge_audit_logs, GovernorRuntime, InteractiveDiskExecutor};
 use uuei_tray::{NativeTray, TrayAction};
 
-/// Backend bridge: prefers privileged Named Pipe IPC (`UueiPulseService`) when reachable,
+/// Backend bridge: prefers privileged Named Pipe IPC (`UueiPulseService`) when reachable
+/// (routing user-profile disk cleanup, Recycle Bin, WSL VHDX, Storage Sense, SQLite VACUUM,
+/// dedup, and file locks through the logged-in user's interactive Session 1+ executor),
 /// otherwise executes directly inside the local Portable Mode `GovernorRuntime`.
 pub enum BackendBridge {
-    ServiceIpc(IpcClient),
+    ServiceIpc {
+        client: IpcClient,
+        local_disk: Box<InteractiveDiskExecutor>,
+    },
     PortableLocal(Arc<GovernorRuntime>),
 }
 
 impl BackendBridge {
     pub fn connect_or_portable(paths: AppPaths) -> Self {
+        let hal = uuei_sys::default_system_hal();
         let client = IpcClient::default_pipe();
         if matches!(client.send(IpcCommand::Ping), Ok(IpcResult::Pong { .. })) {
             tracing::info!("Connected to privileged UueiPulseService via Named Pipe IPC.");
-            return Self::ServiceIpc(client);
+            let local_disk = Box::new(InteractiveDiskExecutor::new(hal, &paths));
+            return Self::ServiceIpc { client, local_disk };
         }
-        let hal = uuei_sys::default_system_hal();
         let runtime = Arc::new(GovernorRuntime::new(hal, paths, false));
         Self::PortableLocal(runtime)
     }
 
     pub fn is_service_ipc(&self) -> bool {
-        matches!(self, Self::ServiceIpc(_))
+        matches!(self, Self::ServiceIpc { .. })
     }
 
     pub fn dispatch(&self, cmd: IpcCommand) -> IpcResult {
         match self {
-            Self::ServiceIpc(c) => match c.send(cmd) {
-                Ok(res) => res,
-                Err(e) => IpcResult::Error {
-                    code: "IPC_ERROR".to_string(),
-                    message: e.to_string(),
+            Self::ServiceIpc { client, local_disk } => match cmd {
+                IpcCommand::ScanCleanupCandidates => {
+                    let wl = InteractiveDiskExecutor::whitelist_from_service_ipc(client);
+                    local_disk.scan_cleanup(&wl)
+                }
+                IpcCommand::ScanWslVhdx => local_disk.scan_wsl_vhdx(),
+                IpcCommand::ExecutePlan(ref plan)
+                    if InteractiveDiskExecutor::is_disk_only_plan(plan) =>
+                {
+                    let wl = InteractiveDiskExecutor::whitelist_from_service_ipc(client);
+                    local_disk.execute_disk_plan(plan, &wl)
+                }
+                IpcCommand::FindDuplicates { root, min_bytes } => {
+                    local_disk.find_duplicates(&root, min_bytes)
+                }
+                IpcCommand::FindFileLocks { path } => local_disk.find_file_locks(&path),
+                IpcCommand::ScanDiskTreemap { root } => {
+                    if uuei_sys::is_current_process_elevated() {
+                        match client.send(IpcCommand::ScanDiskTreemap { root }) {
+                            Ok(res) => res,
+                            Err(e) => IpcResult::Error {
+                                code: "IPC_ERROR".to_string(),
+                                message: e.to_string(),
+                            },
+                        }
+                    } else {
+                        local_disk.scan_treemap_local(&root)
+                    }
+                }
+                IpcCommand::RecentAuditLogs { limit } => {
+                    let svc_logs = match client.send(IpcCommand::RecentAuditLogs { limit }) {
+                        Ok(IpcResult::AuditLogs(logs)) => logs,
+                        _ => Vec::new(),
+                    };
+                    let user_logs = local_disk.recent_audit_logs(limit);
+                    IpcResult::AuditLogs(merge_audit_logs(svc_logs, user_logs, limit))
+                }
+                other => match client.send(other) {
+                    Ok(res) => res,
+                    Err(e) => IpcResult::Error {
+                        code: "IPC_ERROR".to_string(),
+                        message: e.to_string(),
+                    },
                 },
             },
             Self::PortableLocal(rt) => rt.handle_command(cmd),
@@ -75,7 +119,7 @@ impl BackendBridge {
     pub fn background_tick(&self) {
         match self {
             Self::PortableLocal(rt) => rt.background_tick(),
-            Self::ServiceIpc(client) => {
+            Self::ServiceIpc { client, .. } => {
                 // Heartbeat Session 1+ foreground PID & visible window PIDs to Session 0 service.
                 let (foreground_pid, visible_pids) = uuei_sys::query_desktop_ui_context();
                 if foreground_pid.is_some() || !visible_pids.is_empty() {
@@ -93,7 +137,7 @@ impl BackendBridge {
             Self::PortableLocal(rt) => {
                 let _ = rt.shutdown_and_restore();
             }
-            Self::ServiceIpc(client) => {
+            Self::ServiceIpc { client, .. } => {
                 // Ensure tracked EcoQoS/frozen processes are restored when the user exits via tray/GUI.
                 let _ = client.send(IpcCommand::RestoreAllProcesses);
             }
@@ -102,12 +146,33 @@ impl BackendBridge {
 }
 
 enum WorkerJob {
-    ScanCleanup { update_toast: bool },
-    ExecuteCleanup { plan: ExecutionPlan, dry_run: bool },
-    ExecuteShadowReap { plan: ExecutionPlan },
-    ScanTreemap { root: PathBuf },
-    FindDuplicates { root: PathBuf, min_bytes: u64 },
-    FindFileLocks { path: PathBuf },
+    ScanCleanup {
+        update_toast: bool,
+    },
+    ExecuteCleanup {
+        plan: ExecutionPlan,
+        dry_run: bool,
+    },
+    ExecuteShadowReap {
+        plan: ExecutionPlan,
+    },
+    ScanTreemap {
+        root: PathBuf,
+    },
+    FindDuplicates {
+        root: PathBuf,
+        min_bytes: u64,
+    },
+    FindFileLocks {
+        path: PathBuf,
+    },
+    RunStorageSense {
+        handler_id: String,
+        display_name: String,
+    },
+    VacuumSqlite {
+        path: PathBuf,
+    },
 }
 
 enum WorkerEvent {
@@ -133,6 +198,10 @@ enum WorkerEvent {
     FileLocksFound {
         result: IpcResult,
     },
+    ToolExecuted {
+        result: IpcResult,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +219,8 @@ enum NavTab {
 pub struct UueiPulseApp {
     backend: Arc<BackendBridge>,
     tray: Option<NativeTray>,
+    avatar_texture: Option<egui::TextureHandle>,
+    client_is_elevated: bool,
     bg_stop: Arc<AtomicBool>,
     bg_wake: Arc<(Mutex<bool>, Condvar)>,
     bg_thread: Option<JoinHandle<()>>,
@@ -176,6 +247,7 @@ pub struct UueiPulseApp {
     duplicates: Vec<DuplicateGroup>,
     lock_check_path: String,
     file_locks: Vec<FileLockHolder>,
+    sqlite_vacuum_path: String,
     audit_logs: Vec<AuditRecord>,
     ram_history: VecDeque<f32>,
     last_mem_report: Option<MemoryTrimReport>,
@@ -217,6 +289,17 @@ impl UueiPulseApp {
             Some(Arc::new(move || ctx_for_tray.request_repaint())),
         )
         .ok();
+
+        let avatar_texture = uuei_tray::decode_brand_avatar_rgba().map(|(rgba, w, h)| {
+            let color_image =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            cc.egui_ctx.load_texture(
+                "uuei_brand_avatar",
+                color_image,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let client_is_elevated = uuei_sys::is_current_process_elevated();
 
         // Dedicated background governor / UI-context heartbeat thread (runs even when hidden to tray!)
         let bg_stop = Arc::new(AtomicBool::new(false));
@@ -297,6 +380,43 @@ impl UueiPulseApp {
                                 worker_backend.dispatch(IpcCommand::FindFileLocks { path });
                             WorkerEvent::FileLocksFound { result }
                         }
+                        WorkerJob::RunStorageSense {
+                            handler_id,
+                            display_name,
+                        } => {
+                            let plan = ExecutionPlan {
+                                plan_id: format!("storage-sense-{}", Utc::now().timestamp_millis()),
+                                created_at: Utc::now(),
+                                dry_run: false,
+                                automated: false,
+                                actions: vec![PlanAction::RunStorageSenseHandler {
+                                    handler_id,
+                                    display_name: display_name.clone(),
+                                    estimated_bytes: 0,
+                                }],
+                            };
+                            let result = worker_backend.dispatch(IpcCommand::ExecutePlan(plan));
+                            WorkerEvent::ToolExecuted {
+                                result,
+                                label: display_name,
+                            }
+                        }
+                        WorkerJob::VacuumSqlite { path } => {
+                            let label = path.display().to_string();
+                            let plan = ExecutionPlan {
+                                plan_id: format!("sqlite-vacuum-{}", Utc::now().timestamp_millis()),
+                                created_at: Utc::now(),
+                                dry_run: false,
+                                automated: false,
+                                actions: vec![PlanAction::VacuumSqlite {
+                                    rule_id: "manual.sqlite.vacuum".to_string(),
+                                    path,
+                                    estimated_bytes: 0,
+                                }],
+                            };
+                            let result = worker_backend.dispatch(IpcCommand::ExecutePlan(plan));
+                            WorkerEvent::ToolExecuted { result, label }
+                        }
                     };
                     if ev_tx.send(event).is_err() {
                         break;
@@ -321,6 +441,8 @@ impl UueiPulseApp {
         let mut app = Self {
             backend,
             tray,
+            avatar_texture,
+            client_is_elevated,
             bg_stop,
             bg_wake,
             bg_thread,
@@ -347,6 +469,7 @@ impl UueiPulseApp {
             duplicates: Vec::new(),
             lock_check_path: String::new(),
             file_locks: Vec::new(),
+            sqlite_vacuum_path: String::new(),
             audit_logs: Vec::new(),
             ram_history: VecDeque::with_capacity(60),
             last_mem_report: None,
@@ -496,6 +619,39 @@ impl UueiPulseApp {
                     }
                     _ => {}
                 },
+                WorkerEvent::ToolExecuted { result, label } => {
+                    match result {
+                        IpcResult::Execution(rep) => {
+                            let first_err = rep.results.iter().find_map(|r| r.error.as_deref());
+                            self.toast_banner = Some(if let Some(err) = first_err {
+                                format!("{label}: {err}")
+                            } else {
+                                match self.config.language {
+                                    Language::ZhCn => format!(
+                                        "{label} 完成：成功 {}，拦截 {}，释放 {}",
+                                        rep.succeeded,
+                                        rep.blocked,
+                                        format_bytes(rep.total_bytes_reclaimed)
+                                    ),
+                                    Language::EnUs => format!(
+                                        "{label} finished: {} ok, {} blocked, {} reclaimed",
+                                        rep.succeeded,
+                                        rep.blocked,
+                                        format_bytes(rep.total_bytes_reclaimed)
+                                    ),
+                                }
+                            });
+                            self.last_exec_report = Some(rep);
+                        }
+                        IpcResult::Error { code, message } => {
+                            self.toast_banner = Some(format!("[{code}] {message}"));
+                        }
+                        _ => {}
+                    }
+                    if self.active_tab == NavTab::Audit {
+                        self.refresh_audit_logs();
+                    }
+                }
             }
         }
     }
@@ -770,6 +926,9 @@ impl eframe::App for UueiPulseApp {
         // Top Bar
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if let Some(ref tex) = self.avatar_texture {
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(24.0, 24.0))));
+                }
                 ui.heading(
                     egui::RichText::new(APP_NAME)
                         .color(egui::Color32::from_rgb(56, 189, 248))
@@ -792,7 +951,11 @@ impl eframe::App for UueiPulseApp {
                     mode_changed = true;
                 }
                 if mode_changed {
-                    self.persist_config(false);
+                    if self.backend.is_service_ipc() && !self.client_is_elevated {
+                        self.toast_banner = Some(s.msg_local_ui_only.to_string());
+                    } else {
+                        self.persist_config(false);
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -818,7 +981,12 @@ impl eframe::App for UueiPulseApp {
                         if let Some(ref mut tray) = self.tray {
                             tray.set_language(self.config.language);
                         }
-                        self.persist_config(false);
+                        if self.backend.is_service_ipc() && !self.client_is_elevated {
+                            let new_s = strings(self.config.language);
+                            self.toast_banner = Some(new_s.msg_local_ui_only.to_string());
+                        } else {
+                            self.persist_config(false);
+                        }
                     }
                     if ui.button(s.btn_gentle_trim).clicked() {
                         match self.backend.dispatch(IpcCommand::TrimMemory {
@@ -840,6 +1008,7 @@ impl eframe::App for UueiPulseApp {
             });
 
             let mut trigger_recover = false;
+            let mut trigger_relaunch_admin = false;
             if let Some(ref st) = self.status {
                 if st.safe_read_only_mode {
                     ui.horizontal_wrapped(|ui| {
@@ -854,16 +1023,50 @@ impl eframe::App for UueiPulseApp {
                         if ui.small_button(s.btn_recover_fail_closed).clicked() {
                             trigger_recover = true;
                         }
+                        if self.backend.is_service_ipc()
+                            && !self.client_is_elevated
+                            && ui.small_button(s.btn_relaunch_admin).clicked()
+                        {
+                            trigger_relaunch_admin = true;
+                        }
+                    });
+                } else if self.backend.is_service_ipc() && !self.client_is_elevated {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(251, 191, 36),
+                            format!("[i] {}", s.banner_service_non_elevated),
+                        );
+                        if ui.small_button(s.btn_relaunch_admin).clicked() {
+                            trigger_relaunch_admin = true;
+                        }
                     });
                 } else if !st.is_elevated {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(251, 191, 36),
-                        format!("[i] {}", s.banner_portable_limited),
-                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(251, 191, 36),
+                            format!("[i] {}", s.banner_portable_limited),
+                        );
+                        if cfg!(target_os = "windows")
+                            && ui.small_button(s.btn_relaunch_admin).clicked()
+                        {
+                            trigger_relaunch_admin = true;
+                        }
+                    });
                 }
             }
             if trigger_recover {
                 self.recover_from_fail_closed();
+            }
+            if trigger_relaunch_admin {
+                match uuei_sys::relaunch_self_elevated() {
+                    Ok(()) => {
+                        self.exit_requested = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        self.toast_banner = Some(format!("{}{err}", s.msg_relaunch_failed));
+                    }
+                }
             }
             if self.worker_busy {
                 ui.horizontal(|ui| {
@@ -947,8 +1150,16 @@ impl eframe::App for UueiPulseApp {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.heading(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION")));
-                    ui.label(s.about_credit);
+                    ui.horizontal(|ui| {
+                        if let Some(ref tex) = self.avatar_texture {
+                            ui.add(egui::Image::new((tex.id(), egui::vec2(56.0, 56.0))));
+                        }
+                        ui.vertical(|ui| {
+                            ui.heading(format!("{APP_NAME} v{}", env!("CARGO_PKG_VERSION")));
+                            ui.label(s.about_credit);
+                        });
+                    });
+                    ui.add_space(6.0);
                     ui.label(s.lbl_about_repo);
                     ui.label(s.lbl_about_service);
                     if ui.button(s.btn_ok).clicked() {
@@ -1472,18 +1683,38 @@ impl UueiPulseApp {
 
         if !self.storage_sense.is_empty() {
             ui.add_space(8.0);
+            let mut run_ss: Option<(String, String)> = None;
             ui.collapsing(
                 format!("{} ({})", s.lbl_storage_sense, self.storage_sense.len()),
                 |ui| {
                     for h in &self.storage_sense {
-                        if is_expert {
-                            ui.label(format!("• {} ({})", h.display_name, h.clsid));
-                        } else {
-                            ui.label(format!("• {}", h.display_name));
-                        }
+                        ui.horizontal(|ui| {
+                            if is_expert {
+                                ui.label(format!("• {} ({})", h.display_name, h.clsid));
+                                let can_run = !self.worker_busy
+                                    && (!h.requires_elevation || self.client_is_elevated);
+                                if ui
+                                    .add_enabled(
+                                        can_run,
+                                        egui::Button::new(s.btn_run_handler).small(),
+                                    )
+                                    .clicked()
+                                {
+                                    run_ss = Some((h.handler_id.clone(), h.display_name.clone()));
+                                }
+                            } else {
+                                ui.label(format!("• {}", h.display_name));
+                            }
+                        });
                     }
                 },
             );
+            if let Some((handler_id, display_name)) = run_ss {
+                self.enqueue_worker(WorkerJob::RunStorageSense {
+                    handler_id,
+                    display_name,
+                });
+            }
         }
     }
 
@@ -1588,6 +1819,20 @@ impl UueiPulseApp {
                 s.badge_lock, lock.process_name, lock.pid, lock.app_type
             ));
         }
+
+        ui.separator();
+        ui.subheading_or_label(s.lbl_sqlite_title);
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.sqlite_vacuum_path);
+            let can_vacuum = !self.worker_busy && !self.sqlite_vacuum_path.trim().is_empty();
+            if ui
+                .add_enabled(can_vacuum, egui::Button::new(s.btn_vacuum_sqlite))
+                .clicked()
+            {
+                let path = PathBuf::from(self.sqlite_vacuum_path.trim());
+                self.enqueue_worker(WorkerJob::VacuumSqlite { path });
+            }
+        });
     }
 
     fn ui_audit(&mut self, ui: &mut egui::Ui) {

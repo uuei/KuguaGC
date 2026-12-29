@@ -13,7 +13,7 @@ use uuei_domain::types::{
     format_bytes, ExecutionPlan, Language, MemoryTrimMode, PlanAction, RiskLevel,
 };
 use uuei_ipc::{IpcClient, IpcCommand, IpcResult};
-use uuei_service::GovernorRuntime;
+use uuei_service::{merge_audit_logs, GovernorRuntime, InteractiveDiskExecutor};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -181,6 +181,12 @@ enum DiskCommands {
         path: PathBuf,
     },
     Wsl,
+    /// Lossless SQLite database VACUUM (checks locks, symlinks, and active WAL/SHM sidecars)
+    Vacuum {
+        path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -193,33 +199,75 @@ enum ServiceCommands {
 }
 
 enum Dispatcher {
-    Ipc(IpcClient),
+    Ipc {
+        client: IpcClient,
+        local_disk: Box<InteractiveDiskExecutor>,
+    },
     Local(Arc<GovernorRuntime>),
 }
 
 impl Dispatcher {
     fn connect(force_portable: bool) -> Self {
-        if !force_portable {
-            let client = IpcClient::default_pipe();
-            if matches!(client.send(IpcCommand::Ping), Ok(IpcResult::Pong { .. })) {
-                return Self::Ipc(client);
-            }
-        }
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let paths = AppPaths::resolve(exe_dir.as_deref(), false);
         let hal = uuei_sys::default_system_hal();
+        if !force_portable {
+            let client = IpcClient::default_pipe();
+            if matches!(client.send(IpcCommand::Ping), Ok(IpcResult::Pong { .. })) {
+                let local_disk = Box::new(InteractiveDiskExecutor::new(hal, &paths));
+                return Self::Ipc { client, local_disk };
+            }
+        }
         Self::Local(Arc::new(GovernorRuntime::new(hal, paths, false)))
     }
 
     fn call(&self, cmd: IpcCommand) -> IpcResult {
         match self {
-            Self::Ipc(c) => match c.send(cmd) {
-                Ok(r) => r,
-                Err(e) => IpcResult::Error {
-                    code: "IPC_ERROR".to_string(),
-                    message: e.to_string(),
+            Self::Ipc { client, local_disk } => match cmd {
+                IpcCommand::ScanCleanupCandidates => {
+                    let wl = InteractiveDiskExecutor::whitelist_from_service_ipc(client);
+                    local_disk.scan_cleanup(&wl)
+                }
+                IpcCommand::ScanWslVhdx => local_disk.scan_wsl_vhdx(),
+                IpcCommand::ExecutePlan(ref plan)
+                    if InteractiveDiskExecutor::is_disk_only_plan(plan) =>
+                {
+                    let wl = InteractiveDiskExecutor::whitelist_from_service_ipc(client);
+                    local_disk.execute_disk_plan(plan, &wl)
+                }
+                IpcCommand::FindDuplicates { root, min_bytes } => {
+                    local_disk.find_duplicates(&root, min_bytes)
+                }
+                IpcCommand::FindFileLocks { path } => local_disk.find_file_locks(&path),
+                IpcCommand::ScanDiskTreemap { root } => {
+                    if uuei_sys::is_current_process_elevated() {
+                        match client.send(IpcCommand::ScanDiskTreemap { root }) {
+                            Ok(r) => r,
+                            Err(e) => IpcResult::Error {
+                                code: "IPC_ERROR".to_string(),
+                                message: e.to_string(),
+                            },
+                        }
+                    } else {
+                        local_disk.scan_treemap_local(&root)
+                    }
+                }
+                IpcCommand::RecentAuditLogs { limit } => {
+                    let svc_logs = match client.send(IpcCommand::RecentAuditLogs { limit }) {
+                        Ok(IpcResult::AuditLogs(logs)) => logs,
+                        _ => Vec::new(),
+                    };
+                    let user_logs = local_disk.recent_audit_logs(limit);
+                    IpcResult::AuditLogs(merge_audit_logs(svc_logs, user_logs, limit))
+                }
+                other => match client.send(other) {
+                    Ok(r) => r,
+                    Err(e) => IpcResult::Error {
+                        code: "IPC_ERROR".to_string(),
+                        message: e.to_string(),
+                    },
                 },
             },
             Self::Local(rt) => rt.handle_command(cmd),
@@ -385,8 +433,14 @@ fn main() -> anyhow::Result<()> {
                                 && (include_review || c.risk == RiskLevel::Safe)
                         })
                         .collect();
-                    let plan = build_cleanup_plan(&selected, dry_run, false, false);
-                    dispatcher.call(IpcCommand::ExecutePlan(plan))
+                    if selected.is_empty() {
+                        IpcResult::Ack {
+                            message: "No eligible cleanup candidates found.".to_string(),
+                        }
+                    } else {
+                        let plan = build_cleanup_plan(&selected, dry_run, false, false);
+                        dispatcher.call(IpcCommand::ExecutePlan(plan))
+                    }
                 }
                 other => other,
             },
@@ -403,6 +457,20 @@ fn main() -> anyhow::Result<()> {
             }
             DiskCommands::Locks { path } => dispatcher.call(IpcCommand::FindFileLocks { path }),
             DiskCommands::Wsl => dispatcher.call(IpcCommand::ScanWslVhdx),
+            DiskCommands::Vacuum { path, dry_run } => {
+                let plan = ExecutionPlan {
+                    plan_id: format!("cli-vacuum-{}", Utc::now().timestamp_millis()),
+                    created_at: Utc::now(),
+                    dry_run,
+                    automated: false,
+                    actions: vec![PlanAction::VacuumSqlite {
+                        rule_id: "manual.sqlite.vacuum".to_string(),
+                        path,
+                        estimated_bytes: 0,
+                    }],
+                };
+                dispatcher.call(IpcCommand::ExecutePlan(plan))
+            }
         },
         Commands::Audit { limit } => dispatcher.call(IpcCommand::RecentAuditLogs { limit }),
         Commands::Mcp { .. } | Commands::Service { .. } => unreachable!(),

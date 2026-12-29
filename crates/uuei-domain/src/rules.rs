@@ -336,6 +336,12 @@ pub fn expand_env_template(template: &str, env_map: &HashMap<String, String>) ->
     if out.trim().is_empty() {
         None
     } else {
+        #[cfg(not(target_os = "windows"))]
+        let out = if out.starts_with('/') {
+            out.replace('\\', "/")
+        } else {
+            out
+        };
         Some(PathBuf::from(out))
     }
 }

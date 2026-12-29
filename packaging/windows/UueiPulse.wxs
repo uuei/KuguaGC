@@ -54,6 +54,24 @@
                           Remove="uninstall"
                           Wait="yes" />
         </Component>
+        <Component Id="SystemPathEnv" Guid="B8C9D0E1-F2A3-4465-A7B8-C9D0E1F2A3B4">
+          <Environment Id="UueiPulseSystemPath"
+                       Name="PATH"
+                       Value="[INSTALLFOLDER]"
+                       Permanent="no"
+                       Part="last"
+                       Action="set"
+                       System="yes" />
+          <RegistryValue Root="HKLM" Key="Software\uuei\UueiPulse" Name="AddedToPath" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+        <Component Id="TrayAutoStart" Guid="C9D0E1F2-A3B4-4576-B8C9-D0E1F2A3B4C5">
+          <RegistryValue Root="HKLM"
+                         Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="UueiPulse"
+                         Type="string"
+                         Value="&quot;[INSTALLFOLDER]UueiPulse.exe&quot; --minimized"
+                         KeyPath="yes" />
+        </Component>
       </Directory>
     </StandardDirectory>
 
@@ -82,6 +100,8 @@
       <ComponentRef Id="Winapp2SampleComp" />
       <ComponentRef Id="ServiceBinary" />
       <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="SystemPathEnv" />
+      <ComponentRef Id="TrayAutoStart" />
     </Feature>
   </Package>
 </Wix>

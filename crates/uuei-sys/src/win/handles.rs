@@ -422,3 +422,34 @@ pub fn ensure_secure_service_data_dir(dir: &Path) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Relaunches the current executable with UAC elevation (`ShellExecuteW(..., "runas", ...)`).
+pub fn relaunch_self_elevated() -> anyhow::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let exe = std::env::current_exe()?;
+    let verb = to_wide_null_checked("runas")?;
+    let file = to_wide_null_checked(&exe.to_string_lossy())?;
+    let dir_wide = exe
+        .parent()
+        .map(|p| to_wide_null_checked(&p.to_string_lossy()))
+        .transpose()?;
+    let dir_ptr = dir_wide.as_ref().map(|w| w.as_ptr()).unwrap_or(ptr::null());
+
+    // SAFETY: All non-null pointers are NUL-terminated UTF-16 buffers alive across ShellExecuteW.
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            ptr::null(),
+            dir_ptr,
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    if rc <= 32 {
+        anyhow::bail!("ShellExecuteW(runas) failed or was canceled by user (code {rc})");
+    }
+    Ok(())
+}

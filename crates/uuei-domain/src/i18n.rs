@@ -118,6 +118,13 @@ pub struct Strings {
     pub lbl_mode_service: &'static str,
     pub lbl_mode_portable: &'static str,
     pub lbl_mode_standalone: &'static str,
+    pub banner_service_non_elevated: &'static str,
+    pub btn_relaunch_admin: &'static str,
+    pub msg_relaunch_failed: &'static str,
+    pub msg_local_ui_only: &'static str,
+    pub btn_run_handler: &'static str,
+    pub lbl_sqlite_title: &'static str,
+    pub btn_vacuum_sqlite: &'static str,
 }
 
 pub const ZH_CN: Strings = Strings {
@@ -233,6 +240,13 @@ pub const ZH_CN: Strings = Strings {
     lbl_mode_service: "服务模式",
     lbl_mode_portable: "便携模式",
     lbl_mode_standalone: "独立模式",
+    banner_service_non_elevated: "当前以标准权限连接后台服务：可查看状态并清理当前用户缓存；如需系统级瘦身、进程控制或修改服务策略，请提权重启。",
+    btn_relaunch_admin: "以管理员身份重启",
+    msg_relaunch_failed: "提权重启已取消或失败：",
+    msg_local_ui_only: "已仅对当前界面生效（如需持久化至后台服务策略，请点击顶部「以管理员身份重启」）。",
+    btn_run_handler: "运行清理",
+    lbl_sqlite_title: "SQLite 无损数据库压缩 (VACUUM，自动检测文件锁与 WAL)",
+    btn_vacuum_sqlite: "安全压缩 SQLite",
 };
 
 pub const EN_US: Strings = Strings {
@@ -346,6 +360,13 @@ pub const EN_US: Strings = Strings {
     lbl_mode_service: "Service",
     lbl_mode_portable: "Portable",
     lbl_mode_standalone: "Standalone",
+    banner_service_non_elevated: "Connected to UueiPulseService as standard user: telemetry and user-profile cleanup work now; relaunch as Admin for memory trim, process control, or policy edits.",
+    btn_relaunch_admin: "Relaunch as Admin",
+    msg_relaunch_failed: "Elevation relaunch canceled or failed: ",
+    msg_local_ui_only: "Applied to this window only (relaunch as Admin to persist into service policy).",
+    btn_run_handler: "Run",
+    lbl_sqlite_title: "Lossless SQLite VACUUM (auto-checks locks & WAL)",
+    btn_vacuum_sqlite: "Vacuum SQLite",
 };
 
 pub fn strings(lang: Language) -> &'static Strings {
