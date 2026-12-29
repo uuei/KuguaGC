@@ -78,6 +78,7 @@ jobs:
           }
           $ver = "${{ steps.meta.outputs.version }}"
           makensis "/DTARGET_DIR=..\..\target\x86_64-pc-windows-msvc\release" "/DVERSION=$ver" packaging\windows\UueiPulse.nsi
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
           $exe = "dist\UueiPulse-$ver-x64-setup.exe"
           $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$h  $(Split-Path $exe -Leaf)`n" | Out-File -Encoding ascii -NoNewline "$exe.sha256"
@@ -86,11 +87,12 @@ jobs:
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
           if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
-            dotnet tool install --global wix
+            dotnet tool install --global wix --version 4.0.6
           }
           Push-Location packaging\windows
           try {
             wix build UueiPulse.wxs -d "Version=$ver" -o "..\..\dist\UueiPulse-$ver-x64.msi"
+            if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
           } finally {
             Pop-Location
           }
