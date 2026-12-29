@@ -17,6 +17,8 @@ toml.workspace = true
 chrono.workspace = true
 rayon.workspace = true
 blake3.workspace = true
+sha2.workspace = true
+zip.workspace = true
 jwalk.workspace = true
 rusqlite.workspace = true
 

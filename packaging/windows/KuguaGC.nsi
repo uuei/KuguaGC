@@ -3,12 +3,13 @@
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 
 !ifndef TARGET_DIR
   !define TARGET_DIR "..\..\target\x86_64-pc-windows-msvc\release"
 !endif
 !ifndef VERSION
-  !define VERSION "2.0.0"
+  !define VERSION "2.1.0"
 !endif
 
 Name "KuguaGC by uuei"
@@ -63,6 +64,15 @@ Unicode True
 Function .onInit
   SetRegView 64
   SetShellVarContext all
+FunctionEnd
+
+Function .onInstSuccess
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/LAUNCH" $R1
+  ${IfNot} ${Errors}
+    Exec 'explorer.exe "$INSTDIR\KuguaGC.exe"'
+  ${EndIf}
 FunctionEnd
 
 Function un.onInit

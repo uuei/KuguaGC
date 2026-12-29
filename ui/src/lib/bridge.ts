@@ -200,6 +200,8 @@ export const backend = {
   ) => rpc<{ ok: boolean }>('scan_control', { action, intensity }),
   pickFolder: (title?: string) => rpc<{ path: string | null }>('pick_folder', { title }),
   checkUpdates: (manual = true) => rpc<{ started: boolean }>('check_updates', { manual }),
+  downloadAndInstallUpdate: () => rpc<{ started: boolean }>('download_and_install_update'),
+  cancelUpdateDownload: () => rpc<{ ok: boolean }>('cancel_update_download'),
   openReleaseUrl: (url: string) => rpc<{ ok: boolean }>('open_release_url', { url }),
   relaunchElevated: () => rpc<{ ok: boolean }>('relaunch_elevated'),
   windowAction: (

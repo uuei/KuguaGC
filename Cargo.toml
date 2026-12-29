@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 rust-version = "1.82"
 authors = ["uuei"]
@@ -35,6 +35,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 rayon = "1.10"
 blake3 = "1.5"
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 jwalk = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

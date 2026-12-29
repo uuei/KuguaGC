@@ -238,7 +238,7 @@ export default function App() {
       onBridgeEvent('update_state', (st) => {
         setUpdateState(st);
         if (st.state === 'available') {
-          notify(`发现新版本 ${st.release.tag_name}，可前往「设置」查看并下载`);
+          notify(`发现新版本 ${st.release.tag_name}，可前往「设置」一键自动下载并安装`);
         }
       }),
       onBridgeEvent('navigate', ({ tab }) => {
@@ -850,6 +850,20 @@ export default function App() {
                     onCheckUpdates={async () => {
                       setUpdateState({ state: 'checking' });
                       await backend.checkUpdates(true);
+                    }}
+                    onDownloadAndInstallUpdate={async () => {
+                      try {
+                        await backend.downloadAndInstallUpdate();
+                      } catch (err) {
+                        notify(String(err));
+                      }
+                    }}
+                    onCancelUpdateDownload={async () => {
+                      try {
+                        await backend.cancelUpdateDownload();
+                      } catch (err) {
+                        notify(String(err));
+                      }
                     }}
                     onOpenReleaseUrl={async (url) => {
                       await backend.openReleaseUrl(url);

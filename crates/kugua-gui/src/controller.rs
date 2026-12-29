@@ -18,7 +18,10 @@ use kugua_domain::types::{
     CleanupCandidate, ExecutionPlan, MemoryTrimMode, PlanAction, ProcessIdentity, RiskLevel,
     ScanIntensity, ShadowProcessFinding,
 };
-use kugua_domain::update::{ReleaseInfo, GITHUB_RELEASES_WEB_URL};
+use kugua_domain::update::{
+    parse_sha256_file, verify_file_sha256, ReleaseInfo, SelectedUpdateAsset, UpdatePackageKind,
+    GITHUB_RELEASES_WEB_URL, MAX_SHA256_FILE_BYTES, MAX_UPDATE_PACKAGE_BYTES,
+};
 use kugua_ipc::{IpcClient, IpcCommand, IpcResult};
 use kugua_service::{merge_audit_logs, GovernorRuntime, InteractiveDiskExecutor};
 use serde::{Deserialize, Serialize};
@@ -27,7 +30,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Platform callbacks implemented by either Windows WebView2 host or Linux preview host.
 pub trait HostCallbacks: Send + Sync {
@@ -183,20 +186,30 @@ struct ReleaseInfoDto {
     published_at: String,
     notes_summary: String,
     is_newer: bool,
+    asset_name: Option<String>,
+    asset_size_bytes: u64,
+    package_kind: Option<UpdatePackageKind>,
+    can_auto_install: bool,
 }
 
-impl From<ReleaseInfo> for ReleaseInfoDto {
-    fn from(r: ReleaseInfo) -> Self {
+impl ReleaseInfoDto {
+    fn from_release(r: &ReleaseInfo, asset: Option<&SelectedUpdateAsset>) -> Self {
         Self {
-            tag_name: r.tag_name,
-            version: r.version,
-            html_url: r.html_url,
-            published_at: r.published_at,
-            notes_summary: r.body_summary,
+            tag_name: r.tag_name.clone(),
+            version: r.version.clone(),
+            html_url: r.html_url.clone(),
+            published_at: r.published_at.clone(),
+            notes_summary: r.body_summary.clone(),
             is_newer: r.is_newer,
+            asset_name: asset.map(|a| a.asset_name.clone()),
+            asset_size_bytes: asset.map_or(0, |a| a.size_bytes),
+            package_kind: asset.map(|a| a.kind),
+            can_auto_install: asset.is_some_and(|a| a.sha256_url.is_some()),
         }
     }
 }
+
+type CachedRelease = Option<(ReleaseInfo, Option<SelectedUpdateAsset>)>;
 
 pub struct GuiController {
     backend: Arc<BackendBridge>,
@@ -205,6 +218,9 @@ pub struct GuiController {
     scan_progress: Arc<Mutex<ScanProgress>>,
     active_scan_kind: Arc<Mutex<String>>,
     update_state: Arc<Mutex<Value>>,
+    latest_release: Arc<Mutex<CachedRelease>>,
+    update_busy: Arc<AtomicBool>,
+    update_cancel: Arc<AtomicBool>,
     bg_stop: Arc<AtomicBool>,
     bg_wake: Arc<(Mutex<bool>, Condvar)>,
     bg_handle: Mutex<Option<JoinHandle<()>>>,
@@ -248,13 +264,16 @@ impl GuiController {
             scan_progress: Arc::new(Mutex::new(ScanProgress::default())),
             active_scan_kind: Arc::new(Mutex::new("idle".to_string())),
             update_state: Arc::new(Mutex::new(json!({ "state": "idle" }))),
+            latest_release: Arc::new(Mutex::new(None)),
+            update_busy: Arc::new(AtomicBool::new(false)),
+            update_cancel: Arc::new(AtomicBool::new(false)),
             bg_stop,
             bg_wake,
             bg_handle: Mutex::new(bg_handle),
         });
 
         if initial_cfg.check_updates_on_startup {
-            ctrl.spawn_update_check();
+            ctrl.spawn_update_check(initial_cfg.auto_install_updates);
         }
 
         ctrl
@@ -561,8 +580,16 @@ impl GuiController {
                 Ok(json!({ "path": path }))
             }
             "check_updates" => {
-                self.spawn_update_check();
+                self.spawn_update_check(false);
                 Ok(json!({ "started": true }))
+            }
+            "download_and_install_update" => {
+                self.spawn_download_and_install_update()?;
+                Ok(json!({ "started": true }))
+            }
+            "cancel_update_download" => {
+                self.update_cancel.store(true, Ordering::Relaxed);
+                Ok(json!({ "ok": true }))
             }
             "open_release_url" => {
                 let url = params
@@ -848,37 +875,228 @@ impl GuiController {
         Ok(())
     }
 
-    pub fn spawn_update_check(self: &Arc<Self>) {
-        let checking = json!({ "state": "checking" });
+    fn set_update_state(&self, val: Value) {
         if let Ok(mut u) = self.update_state.lock() {
-            *u = checking.clone();
+            *u = val.clone();
         }
-        self.emit_event("update_state", checking);
+        self.emit_event("update_state", val);
+    }
+
+    fn is_portable_runtime(&self) -> bool {
+        let has_marker = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(".portable").exists()))
+            .unwrap_or(false);
+        has_marker || self.current_config().portable_mode
+    }
+
+    pub fn spawn_update_check(self: &Arc<Self>, auto_install_if_newer: bool) {
+        if self.update_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        self.set_update_state(json!({ "state": "checking" }));
 
         let ctrl = Arc::clone(self);
         let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        let prefer_portable = self.is_portable_runtime();
         let _ = std::thread::Builder::new()
             .name("kugua-update-check".to_string())
+            .spawn(
+                move || match kugua_sys::check_github_latest_release(&current_ver) {
+                    Ok(info) if info.is_newer => {
+                        let selected = info.select_asset(prefer_portable);
+                        let dto = ReleaseInfoDto::from_release(&info, selected.as_ref());
+                        let can_auto = dto.can_auto_install;
+                        if let Ok(mut slot) = ctrl.latest_release.lock() {
+                            *slot = Some((info, selected));
+                        }
+                        ctrl.set_update_state(json!({
+                            "state": "available",
+                            "release": dto,
+                        }));
+                        if auto_install_if_newer && can_auto {
+                            let _ = ctrl.spawn_download_and_install_update();
+                        }
+                    }
+                    Ok(_) => {
+                        ctrl.set_update_state(json!({
+                            "state": "up_to_date",
+                            "current_version": current_ver,
+                        }));
+                    }
+                    Err(e) => {
+                        ctrl.set_update_state(json!({
+                            "state": "error",
+                            "message": e.to_string(),
+                        }));
+                    }
+                },
+            );
+    }
+
+    pub fn spawn_download_and_install_update(self: &Arc<Self>) -> Result<(), String> {
+        let (release, asset) = {
+            let slot = self
+                .latest_release
+                .lock()
+                .map_err(|_| "Update state lock poisoned".to_string())?;
+            let Some((rel, maybe_asset)) = slot.as_ref() else {
+                return Err("请先检查更新以获取最新版本信息".to_string());
+            };
+            let Some(asset) = maybe_asset.clone() else {
+                return Err("该版本未附带可自动安装的 Windows 安装包".to_string());
+            };
+            (rel.clone(), asset)
+        };
+        let Some(sha256_url) = asset.sha256_url.clone() else {
+            return Err("安全拦截：该版本缺少 SHA-256 校验文件，拒绝自动安装".to_string());
+        };
+
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return Err("更新下载正在进行中".to_string());
+        }
+        self.update_cancel.store(false, Ordering::Relaxed);
+
+        let ctrl = Arc::clone(self);
+        let current_ver = env!("CARGO_PKG_VERSION").to_string();
+        std::thread::Builder::new()
+            .name("kugua-update-install".to_string())
             .spawn(move || {
-                let next_val = match kugua_sys::check_github_latest_release(&current_ver) {
-                    Ok(info) if info.is_newer => json!({
-                        "state": "available",
-                        "release": ReleaseInfoDto::from(info),
-                    }),
-                    Ok(_) => json!({
-                        "state": "up_to_date",
-                        "current_version": current_ver,
-                    }),
-                    Err(e) => json!({
-                        "state": "error",
-                        "message": e.to_string(),
-                    }),
-                };
-                if let Ok(mut u) = ctrl.update_state.lock() {
-                    *u = next_val.clone();
+                struct BusyGuard(Arc<AtomicBool>);
+                impl Drop for BusyGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
                 }
-                ctrl.emit_event("update_state", next_val);
-            });
+                let _busy = BusyGuard(Arc::clone(&ctrl.update_busy));
+
+                let ua = format!("KuguaGC/{current_ver}");
+                let safe_tag: String = release
+                    .tag_name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let staging_dir = std::env::temp_dir().join("KuguaGC-Update").join(safe_tag);
+                let dest_path = staging_dir.join(&asset.asset_name);
+
+                ctrl.set_update_state(json!({
+                    "state": "downloading",
+                    "tag_name": release.tag_name,
+                    "asset_name": asset.asset_name,
+                    "downloaded_bytes": 0,
+                    "total_bytes": asset.size_bytes,
+                    "percent": 0,
+                    "speed_bps": 0,
+                }));
+
+                // 1. Fetch companion .sha256 checksum first
+                let expected_sha = match kugua_sys::download_update_text(
+                    &sha256_url,
+                    &ua,
+                    MAX_SHA256_FILE_BYTES,
+                )
+                .and_then(|txt| {
+                    parse_sha256_file(&txt)
+                        .ok_or_else(|| anyhow::anyhow!("SHA-256 校验文件格式异常"))
+                }) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        ctrl.set_update_state(json!({
+                            "state": "error",
+                            "message": format!("获取 SHA-256 校验值失败：{e}"),
+                        }));
+                        return;
+                    }
+                };
+
+                // 2. Stream-download package with real-time progress & instant cancel
+                let started = Instant::now();
+                let dl_res = kugua_sys::download_update_file(
+                    &asset.download_url,
+                    &dest_path,
+                    &ua,
+                    MAX_UPDATE_PACKAGE_BYTES,
+                    &ctrl.update_cancel,
+                    &mut |downloaded, total| {
+                        let effective_total = if total > 0 { total } else { asset.size_bytes };
+                        let pct = downloaded
+                            .saturating_mul(100)
+                            .checked_div(effective_total)
+                            .unwrap_or(0)
+                            .min(100);
+                        let secs = started.elapsed().as_secs_f64().max(0.1);
+                        let speed_bps = (downloaded as f64 / secs) as u64;
+                        ctrl.set_update_state(json!({
+                            "state": "downloading",
+                            "tag_name": release.tag_name,
+                            "asset_name": asset.asset_name,
+                            "downloaded_bytes": downloaded,
+                            "total_bytes": effective_total,
+                            "percent": pct,
+                            "speed_bps": speed_bps,
+                        }));
+                    },
+                );
+
+                if ctrl.update_cancel.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&dest_path);
+                    let dto = ReleaseInfoDto::from_release(&release, Some(&asset));
+                    ctrl.set_update_state(json!({
+                        "state": "available",
+                        "release": dto,
+                    }));
+                    return;
+                }
+
+                if let Err(e) = dl_res {
+                    ctrl.set_update_state(json!({
+                        "state": "error",
+                        "message": format!("下载更新包失败：{e}"),
+                    }));
+                    return;
+                }
+
+                // 3. Strict byte-for-byte SHA-256 verification before execution!
+                ctrl.set_update_state(json!({
+                    "state": "verifying",
+                    "tag_name": release.tag_name,
+                    "asset_name": asset.asset_name,
+                }));
+                if let Err(e) = verify_file_sha256(&dest_path, &expected_sha) {
+                    let _ = std::fs::remove_file(&dest_path);
+                    ctrl.set_update_state(json!({
+                        "state": "error",
+                        "message": format!("安全拦截：SHA-256 校验未通过，已自动丢弃下载文件（{e}）"),
+                    }));
+                    return;
+                }
+
+                // 4. Launch silent NSIS upgrade or Portable hot-swap, then cleanly exit & restore!
+                ctrl.set_update_state(json!({
+                    "state": "installing",
+                    "tag_name": release.tag_name,
+                    "asset_name": asset.asset_name,
+                    "package_kind": asset.kind,
+                }));
+                if let Err(e) = kugua_sys::apply_verified_update(&dest_path, asset.kind) {
+                    ctrl.set_update_state(json!({
+                        "state": "error",
+                        "message": format!("启动自动安装失败：{e}"),
+                    }));
+                    return;
+                }
+
+                std::thread::sleep(Duration::from_millis(450));
+                ctrl.host.window_action("exit_and_restore");
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 

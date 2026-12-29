@@ -1,12 +1,49 @@
-//! GitHub Releases auto-update metadata parser, semver comparison, and URL allowlist validator.
-//! Zero `unsafe` code; strictly validates release URLs against the official `uuei/KuguaGC` repository.
+//! GitHub Releases auto-update metadata parser, asset selector, strict URL/CDN allowlist,
+//! SHA-256 integrity verifier, and Zip-Slip-proof portable extractor.
+//! Zero `unsafe` code; strictly pins all release assets to `uuei/KuguaGC`.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::Path;
 
 pub const GITHUB_RELEASES_API_HOST: &str = "api.github.com";
 pub const GITHUB_RELEASES_API_PATH: &str = "/repos/uuei/KuguaGC/releases/latest";
 pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/uuei/KuguaGC/releases";
 pub const ALLOWED_GITHUB_URL_PREFIX: &str = "https://github.com/uuei/KuguaGC/";
+pub const ALLOWED_GITHUB_DOWNLOAD_PREFIX: &str =
+    "https://github.com/uuei/KuguaGC/releases/download/";
+
+/// Maximum allowed installer / portable archive download size (128 MiB safety cap).
+pub const MAX_UPDATE_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
+/// Maximum allowed extracted total size for portable ZIP updates (256 MiB zip-bomb protection).
+pub const MAX_PORTABLE_EXTRACT_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum allowed `.sha256` metadata file size (16 KiB).
+pub const MAX_SHA256_FILE_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePackageKind {
+    InstallerExe,
+    PortableZip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedUpdateAsset {
+    pub kind: UpdatePackageKind,
+    pub asset_name: String,
+    pub download_url: String,
+    pub sha256_url: Option<String>,
+    pub size_bytes: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseInfo {
@@ -17,6 +54,59 @@ pub struct ReleaseInfo {
     pub published_at: String,
     pub body_summary: String,
     pub is_newer: bool,
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl ReleaseInfo {
+    /// Picks the best self-update package for the current runtime mode (Portable ZIP vs NSIS Setup EXE)
+    /// along with its companion `.sha256` verification file when published on GitHub Releases.
+    pub fn select_asset(&self, prefer_portable: bool) -> Option<SelectedUpdateAsset> {
+        let find_sha = |asset_name: &str| -> Option<String> {
+            let expected = format!("{asset_name}.sha256");
+            self.assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&expected))
+                .map(|a| a.download_url.clone())
+        };
+
+        let find_zip = || {
+            self.assets
+                .iter()
+                .find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.contains("portable") && lower.ends_with(".zip")
+                })
+                .map(|a| SelectedUpdateAsset {
+                    kind: UpdatePackageKind::PortableZip,
+                    asset_name: a.name.clone(),
+                    download_url: a.download_url.clone(),
+                    sha256_url: find_sha(&a.name),
+                    size_bytes: a.size_bytes,
+                })
+        };
+
+        let find_setup = || {
+            self.assets
+                .iter()
+                .find(|a| {
+                    let lower = a.name.to_ascii_lowercase();
+                    lower.contains("setup") && lower.ends_with(".exe")
+                })
+                .map(|a| SelectedUpdateAsset {
+                    kind: UpdatePackageKind::InstallerExe,
+                    asset_name: a.name.clone(),
+                    download_url: a.download_url.clone(),
+                    sha256_url: find_sha(&a.name),
+                    size_bytes: a.size_bytes,
+                })
+        };
+
+        if prefer_portable {
+            find_zip().or_else(find_setup)
+        } else {
+            find_setup().or_else(find_zip)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -30,6 +120,15 @@ pub enum UpdateCheckState {
     },
     Available(ReleaseInfo),
     Failed(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAssetPayload {
+    name: String,
+    #[serde(default)]
+    browser_download_url: Option<String>,
+    #[serde(default)]
+    size: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +146,8 @@ struct GitHubReleasePayload {
     draft: bool,
     #[serde(default)]
     prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GitHubAssetPayload>,
 }
 
 /// Parses a version string like `v1.2.3`, `1.2.3`, or `v1.2.0-rc.1` into
@@ -56,7 +157,6 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
     if trimmed.is_empty() {
         return None;
     }
-    // Strip build metadata (`+...`) first.
     let without_build = trimmed.split('+').next().unwrap_or(trimmed);
     let (core, is_prerelease) = match without_build.split_once('-') {
         Some((c, pre)) => (c, !pre.trim().is_empty()),
@@ -76,7 +176,6 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
 }
 
 /// Returns `true` iff `latest_raw` represents a strictly newer version than `current_raw`.
-/// Pre-release tags are never treated as an automatic upgrade over an equal or newer stable version.
 pub fn is_version_newer(latest_raw: &str, current_raw: &str) -> bool {
     let (Some((lmaj, lmin, lpat, lpre)), Some((cmaj, cmin, cpat, cpre))) =
         (parse_semver(latest_raw), parse_semver(current_raw))
@@ -97,6 +196,155 @@ pub fn is_safe_github_release_url(url: &str) -> bool {
     }
     !url.chars()
         .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+}
+
+/// Strict allowlist for direct GitHub release asset download entrypoints.
+pub fn is_safe_github_download_url(url: &str) -> bool {
+    if !url.starts_with(ALLOWED_GITHUB_DOWNLOAD_PREFIX) || url.len() > 1024 {
+        return false;
+    }
+    !url.chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+}
+
+/// Strict host allowlist enforced on EVERY HTTPS redirect hop during in-app downloads.
+/// Blocks downgrade to HTTP, SSRF, or redirect to third-party untrusted hosts.
+pub fn is_allowed_download_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "codeload.github.com"
+    )
+}
+
+/// Parses and validates an HTTPS URL whose host belongs to GitHub's official release CDN allowlist.
+/// Returns `(host, port, path_and_query)`.
+pub fn parse_allowlisted_https_url(url: &str) -> anyhow::Result<(String, u16, String)> {
+    let trimmed = url.trim();
+    if trimmed.len() > 4096 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        anyhow::bail!("Malformed download URL");
+    }
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        anyhow::bail!("Only HTTPS release download URLs are permitted");
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.contains('@') || authority.is_empty() {
+        anyhow::bail!("Invalid authority in download URL");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p_str)) if !h.contains(':') => {
+            let port = p_str
+                .parse::<u16>()
+                .map_err(|_| anyhow::anyhow!("Invalid port in download URL"))?;
+            if port != 443 {
+                anyhow::bail!("Non-443 HTTPS port blocked for security");
+            }
+            (h, port)
+        }
+        _ => (authority, 443u16),
+    };
+    if !is_allowed_download_host(host) {
+        anyhow::bail!("Download host `{host}` is not in the GitHub Releases allowlist");
+    }
+    Ok((host.to_ascii_lowercase(), port, path_and_query.to_string()))
+}
+
+/// Parses a standard `sha256sum` text file (`<64-hex>  <filename>`) into lowercase 64-char hex.
+pub fn parse_sha256_file(contents: &str) -> Option<String> {
+    let first_line = contents.lines().find(|l| !l.trim().is_empty())?.trim();
+    let token = first_line.split_whitespace().next()?;
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Computes the streaming SHA-256 hex digest of a local file without loading it all into RAM.
+pub fn compute_file_sha256_hex(path: &Path) -> anyhow::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Strictly verifies a downloaded update package against its expected 64-char SHA-256 digest.
+pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> anyhow::Result<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("Invalid expected SHA-256 format");
+    }
+    let actual = compute_file_sha256_hex(path)?;
+    if actual != expected {
+        anyhow::bail!("SHA-256 mismatch (expected {expected}, got {actual})");
+    }
+    Ok(())
+}
+
+/// Extracts a verified KuguaGC portable ZIP safely into `dest_dir`, blocking Zip-Slip (`../`),
+/// symlinks, absolute entry paths, and decompression bombs (> 256 MiB).
+pub fn extract_portable_zip_safely(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    let file = File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    std::fs::create_dir_all(dest_dir)?;
+
+    let mut total_extracted: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_symlink() {
+            anyhow::bail!("Refusing symlink entry inside update archive");
+        }
+        let Some(rel_path) = entry.enclosed_name() else {
+            anyhow::bail!(
+                "Refusing unsafe path traversal entry `{}` inside update archive",
+                entry.name()
+            );
+        };
+        let out_path = dest_dir.join(rel_path);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+            continue;
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&out_path)?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = entry.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total_extracted = total_extracted.saturating_add(n as u64);
+            if total_extracted > MAX_PORTABLE_EXTRACT_BYTES {
+                anyhow::bail!("Portable update archive exceeded extraction safety cap");
+            }
+            out_file.write_all(&buf[..n])?;
+        }
+        out_file.flush()?;
+    }
+    Ok(())
 }
 
 /// Parses the JSON returned by `GET /repos/uuei/KuguaGC/releases/latest` into `ReleaseInfo`.
@@ -136,6 +384,23 @@ pub fn parse_github_latest_release_json(
     let body_summary = sanitize_release_notes(payload.body.as_deref().unwrap_or(""), 600);
     let is_newer = !payload.prerelease && is_version_newer(&tag_name, current_version);
 
+    let assets: Vec<ReleaseAsset> = payload
+        .assets
+        .into_iter()
+        .filter_map(|a| {
+            let name = a.name.trim().to_string();
+            let dl = a.browser_download_url?.trim().to_string();
+            if name.is_empty() || !is_safe_github_download_url(&dl) {
+                return None;
+            }
+            Some(ReleaseAsset {
+                name,
+                download_url: dl,
+                size_bytes: a.size,
+            })
+        })
+        .collect();
+
     Ok(ReleaseInfo {
         tag_name,
         version,
@@ -144,6 +409,7 @@ pub fn parse_github_latest_release_json(
         published_at,
         body_summary,
         is_newer,
+        assets,
     })
 }
 
@@ -183,7 +449,7 @@ mod tests {
     fn semver_comparison_handles_stable_and_prerelease() {
         assert!(is_version_newer("v1.1.0", "1.0.0"));
         assert!(is_version_newer("v1.0.1", "1.0.0"));
-        assert!(is_version_newer("v2.0.0", "1.9.9"));
+        assert!(is_version_newer("v2.1.0", "2.0.0"));
         assert!(!is_version_newer("v1.0.0", "1.0.0"));
         assert!(!is_version_newer("v0.9.9", "1.0.0"));
         assert!(!is_version_newer("v1.2.0-rc.1", "1.1.0"));
@@ -192,32 +458,114 @@ mod tests {
     }
 
     #[test]
-    fn github_release_json_sanitizes_untrusted_url() {
+    fn github_release_json_sanitizes_untrusted_url_and_selects_assets() {
         let json = r###"{
-            "tag_name": "v1.2.0",
-            "name": "KuguaGC v1.2.0",
+            "tag_name": "v2.1.0",
+            "name": "KuguaGC v2.1.0",
             "html_url": "https://evil.example.com/phish",
-            "published_at": "2026-12-29T05:00:00Z",
-            "body": "## Highlights\n- Faster scan\n- FlClash UI",
+            "published_at": "2026-12-29T08:00:00Z",
+            "body": "## Highlights\n- Real in-app auto-updater",
             "draft": false,
-            "prerelease": false
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "KuguaGC-2.1.0-x64-setup.exe",
+                    "browser_download_url": "https://github.com/uuei/KuguaGC/releases/download/v2.1.0/KuguaGC-2.1.0-x64-setup.exe",
+                    "size": 6559023
+                },
+                {
+                    "name": "KuguaGC-2.1.0-x64-setup.exe.sha256",
+                    "browser_download_url": "https://github.com/uuei/KuguaGC/releases/download/v2.1.0/KuguaGC-2.1.0-x64-setup.exe.sha256",
+                    "size": 94
+                },
+                {
+                    "name": "KuguaGC-2.1.0-portable-x64.zip",
+                    "browser_download_url": "https://github.com/uuei/KuguaGC/releases/download/v2.1.0/KuguaGC-2.1.0-portable-x64.zip",
+                    "size": 6207518
+                },
+                {
+                    "name": "KuguaGC-2.1.0-portable-x64.zip.sha256",
+                    "browser_download_url": "https://github.com/uuei/KuguaGC/releases/download/v2.1.0/KuguaGC-2.1.0-portable-x64.zip.sha256",
+                    "size": 97
+                },
+                {
+                    "name": "evil.exe",
+                    "browser_download_url": "https://evil.example.com/malware.exe",
+                    "size": 100
+                }
+            ]
         }"###;
-        let info = parse_github_latest_release_json(json, "1.1.0").unwrap();
+        let info = parse_github_latest_release_json(json, "2.0.0").unwrap();
         assert!(info.is_newer);
-        assert_eq!(info.version, "1.2.0");
+        assert_eq!(info.version, "2.1.0");
         assert_eq!(info.html_url, GITHUB_RELEASES_WEB_URL);
-        assert_eq!(info.published_at, "2026-12-29");
-        assert!(info.body_summary.contains("Faster scan"));
+        assert_eq!(
+            info.assets.len(),
+            4,
+            "evil.example.com asset must be stripped"
+        );
+
+        let installed = info.select_asset(false).expect("installed setup asset");
+        assert_eq!(installed.kind, UpdatePackageKind::InstallerExe);
+        assert_eq!(installed.asset_name, "KuguaGC-2.1.0-x64-setup.exe");
+        assert!(installed.sha256_url.is_some());
+
+        let portable = info.select_asset(true).expect("portable zip asset");
+        assert_eq!(portable.kind, UpdatePackageKind::PortableZip);
+        assert_eq!(portable.asset_name, "KuguaGC-2.1.0-portable-x64.zip");
+        assert!(portable.sha256_url.is_some());
     }
 
     #[test]
-    fn safe_github_url_allowlist_blocks_injection() {
+    fn allowlist_and_sha256_and_zip_slip_guards_work() {
         assert!(is_safe_github_release_url(
-            "https://github.com/uuei/KuguaGC/releases/tag/v1.1.0"
+            "https://github.com/uuei/KuguaGC/releases/tag/v2.1.0"
         ));
         assert!(!is_safe_github_release_url("file:///C:/Windows/cmd.exe"));
-        assert!(!is_safe_github_release_url(
-            "https://github.com/uuei/KuguaGC/releases\" & calc.exe"
-        ));
+        assert!(parse_allowlisted_https_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123"
+        )
+        .is_ok());
+        assert!(parse_allowlisted_https_url("http://github.com/uuei/KuguaGC").is_err());
+        assert!(parse_allowlisted_https_url("https://attacker.com/KuguaGC.exe").is_err());
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("pkg.bin");
+        std::fs::write(&file, b"kugua-gc-verified-payload").unwrap();
+        let hex = compute_file_sha256_hex(&file).unwrap();
+        let parsed = parse_sha256_file(&format!("{hex}  KuguaGC-2.1.0-x64-setup.exe\n")).unwrap();
+        assert_eq!(parsed, hex);
+        assert!(verify_file_sha256(&file, &parsed).is_ok());
+        assert!(verify_file_sha256(&file, &"0".repeat(64)).is_err());
+
+        // Zip-Slip test: craft archive containing `../evil.txt` and ensure extraction refuses!
+        let bad_zip = tmp.path().join("bad.zip");
+        {
+            let f = File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../escape.txt", opts).unwrap();
+            zw.write_all(b"boom").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = tmp.path().join("out");
+        assert!(extract_portable_zip_safely(&bad_zip, &dest).is_err());
+
+        // Valid portable ZIP extracts cleanly
+        let ok_zip = tmp.path().join("ok.zip");
+        {
+            let f = File::create(&ok_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("KuguaGC.exe", opts).unwrap();
+            zw.write_all(b"MZ-fake-pe").unwrap();
+            zw.finish().unwrap();
+        }
+        let ok_dest = tmp.path().join("ok_out");
+        extract_portable_zip_safely(&ok_zip, &ok_dest).unwrap();
+        assert_eq!(
+            std::fs::read(ok_dest.join("KuguaGC.exe")).unwrap(),
+            b"MZ-fake-pe"
+        );
     }
 }

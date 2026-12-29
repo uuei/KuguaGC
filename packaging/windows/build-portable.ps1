@@ -1,6 +1,6 @@
 param(
     [string]$TargetDir = "target\x86_64-pc-windows-msvc\release",
-    [string]$Version = "2.0.0"
+    [string]$Version = "2.1.0"
 )
 
 $ErrorActionPreference = "Stop"

@@ -186,6 +186,8 @@ pub struct KuguaGcConfig {
     #[serde(default = "default_true")]
     pub check_updates_on_startup: bool,
     #[serde(default)]
+    pub auto_install_updates: bool,
+    #[serde(default)]
     pub memory: MemoryPolicyConfig,
     #[serde(default)]
     pub governor: GovernorPolicyConfig,
@@ -207,6 +209,7 @@ impl Default for KuguaGcConfig {
             bento_order: default_bento_order(),
             portable_mode: false,
             check_updates_on_startup: true,
+            auto_install_updates: false,
             memory: MemoryPolicyConfig::default(),
             governor: GovernorPolicyConfig::default(),
             cleanup: CleanupPolicyConfig::default(),

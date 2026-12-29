@@ -1,22 +1,34 @@
-//! Proxy-aware Windows `WinHTTP` client for GitHub Releases update checks and
-//! strict allowlisted browser launch for `https://github.com/uuei/KuguaGC/...` URLs.
+//! Proxy-aware Windows `WinHTTP` client for GitHub Releases update checks,
+//! redirect-validated streaming downloads with progress & instant cancellation,
+//! SHA-256 verified auto-installation (NSIS silent upgrade + Portable ZIP hot-swap),
+//! and allowlisted browser fallback for changelog viewing.
 
 use crate::win::handles::{last_win32_error, to_wide_null_checked};
 use kugua_domain::update::{
-    is_safe_github_release_url, GITHUB_RELEASES_API_HOST, GITHUB_RELEASES_API_PATH,
+    extract_portable_zip_safely, is_safe_github_release_url, parse_allowlisted_https_url,
+    UpdatePackageKind, GITHUB_RELEASES_API_HOST, GITHUB_RELEASES_API_PATH,
 };
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_RESPONSE_BYTES: usize = 512 * 1024;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct OwnedWinHttp(*mut core::ffi::c_void);
 
@@ -45,9 +57,10 @@ impl Drop for OwnedWinHttp {
     }
 }
 
-/// Fetches `https://api.github.com/repos/uuei/KuguaGC/releases/latest` over TLS via WinHTTP.
-/// Automatically inherits Windows system/PAC/FlClash proxy settings via `WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`.
-pub fn fetch_github_latest_release_json(user_agent: &str) -> anyhow::Result<String> {
+fn open_proxy_aware_session(
+    user_agent: &str,
+    receive_timeout_ms: i32,
+) -> anyhow::Result<OwnedWinHttp> {
     let ua_wide = to_wide_null_checked(user_agent)?;
     // SAFETY: `ua_wide` is NUL-terminated UTF-16; proxy pointers are null for automatic proxy mode.
     let raw_session = unsafe {
@@ -72,89 +85,178 @@ pub fn fetch_github_latest_release_json(user_agent: &str) -> anyhow::Result<Stri
     };
     let session = OwnedWinHttp::from_raw(raw_session)
         .ok_or_else(|| last_win32_error("WinHttpOpen failed"))?;
-
-    // Bounded timeouts: 6s resolve/connect, 8s send/receive so offline systems fail fast.
     // SAFETY: Valid WinHTTP session handle.
     unsafe {
-        WinHttpSetTimeouts(session.as_raw(), 6000, 6000, 8000, 8000);
+        WinHttpSetTimeouts(session.as_raw(), 8000, 8000, 10000, receive_timeout_ms);
     }
+    Ok(session)
+}
 
-    let host_wide = to_wide_null_checked(GITHUB_RELEASES_API_HOST)?;
-    // SAFETY: Valid session handle and NUL-terminated host string.
-    let connect = OwnedWinHttp::from_raw(unsafe {
-        WinHttpConnect(
-            session.as_raw(),
-            host_wide.as_ptr(),
-            INTERNET_DEFAULT_HTTPS_PORT,
-            0,
-        )
-    })
-    .ok_or_else(|| last_win32_error("WinHttpConnect failed"))?;
-
-    let verb_wide = to_wide_null_checked("GET")?;
-    let path_wide = to_wide_null_checked(GITHUB_RELEASES_API_PATH)?;
-    // SAFETY: Valid connection handle and NUL-terminated verb/path; TLS enforced by WINHTTP_FLAG_SECURE.
-    let request = OwnedWinHttp::from_raw(unsafe {
-        WinHttpOpenRequest(
-            connect.as_raw(),
-            verb_wide.as_ptr(),
-            path_wide.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    })
-    .ok_or_else(|| last_win32_error("WinHttpOpenRequest failed"))?;
-
-    let headers_wide = to_wide_null_checked(
-        "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
-    )?;
-    // SAFETY: `headers_wide` is NUL-terminated; passing u32::MAX instructs WinHTTP to measure length.
-    let sent = unsafe {
-        WinHttpSendRequest(
-            request.as_raw(),
-            headers_wide.as_ptr(),
-            u32::MAX,
-            ptr::null(),
-            0,
-            0,
-            0,
-        )
-    };
-    if sent == 0 {
-        return Err(last_win32_error("WinHttpSendRequest failed"));
-    }
-
-    // SAFETY: Valid sent request handle.
-    if unsafe { WinHttpReceiveResponse(request.as_raw(), ptr::null_mut()) } == 0 {
-        return Err(last_win32_error("WinHttpReceiveResponse failed"));
-    }
-
-    let mut status_code: u32 = 0;
-    let mut status_size: u32 = core::mem::size_of::<u32>() as u32;
-    // SAFETY: `status_code` matches WINHTTP_QUERY_FLAG_NUMBER (u32).
-    let got_status = unsafe {
+fn query_header_string(request: &OwnedWinHttp, query: u32) -> Option<String> {
+    let mut byte_len: u32 = 0;
+    // SAFETY: First call queries required UTF-16 byte length with null buffer.
+    unsafe {
         WinHttpQueryHeaders(
             request.as_raw(),
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            query,
             ptr::null(),
-            (&mut status_code as *mut u32).cast(),
-            &mut status_size,
+            ptr::null_mut(),
+            &mut byte_len,
+            ptr::null_mut(),
+        );
+    }
+    if byte_len == 0 || byte_len > 16 * 1024 {
+        return None;
+    }
+    let u16_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    let mut out_len = byte_len;
+    // SAFETY: `buf` is at least `out_len` bytes writable.
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request.as_raw(),
+            query,
+            ptr::null(),
+            buf.as_mut_ptr().cast(),
+            &mut out_len,
             ptr::null_mut(),
         )
     };
-    if got_status == 0 {
-        return Err(last_win32_error("WinHttpQueryHeaders(status) failed"));
+    if ok == 0 {
+        return None;
     }
-    if status_code != 200 {
-        anyhow::bail!("GitHub Releases API returned HTTP {status_code}");
+    let chars = (out_len as usize) / 2;
+    let slice = &buf[..chars.min(buf.len())];
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(slice, |i| &slice[..i]);
+    Some(String::from_utf16_lossy(trimmed))
+}
+
+fn send_allowlisted_https_get(
+    session: &OwnedWinHttp,
+    initial_url: &str,
+    extra_headers: &str,
+    max_redirects: usize,
+) -> anyhow::Result<(OwnedWinHttp, OwnedWinHttp, Option<u64>)> {
+    let mut current_url = initial_url.to_string();
+    let verb_wide = to_wide_null_checked("GET")?;
+    let headers_wide = if extra_headers.is_empty() {
+        None
+    } else {
+        Some(to_wide_null_checked(extra_headers)?)
+    };
+
+    for _hop in 0..=max_redirects {
+        let (host, port, path_and_query) = parse_allowlisted_https_url(&current_url)?;
+        let host_wide = to_wide_null_checked(&host)?;
+        // SAFETY: Valid session handle and NUL-terminated allowlisted host.
+        let connect = OwnedWinHttp::from_raw(unsafe {
+            WinHttpConnect(session.as_raw(), host_wide.as_ptr(), port, 0)
+        })
+        .ok_or_else(|| last_win32_error("WinHttpConnect failed"))?;
+
+        let path_wide = to_wide_null_checked(&path_and_query)?;
+        // SAFETY: Valid connect handle; TLS strictly enforced via WINHTTP_FLAG_SECURE.
+        let request = OwnedWinHttp::from_raw(unsafe {
+            WinHttpOpenRequest(
+                connect.as_raw(),
+                verb_wide.as_ptr(),
+                path_wide.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        })
+        .ok_or_else(|| last_win32_error("WinHttpOpenRequest failed"))?;
+
+        // Disable automatic redirects so EVERY redirect target host is checked against our allowlist!
+        let mut disable_flags: u32 = WINHTTP_DISABLE_REDIRECTS;
+        // SAFETY: `disable_flags` is a 4-byte u32 matching WINHTTP_OPTION_DISABLE_FEATURE.
+        unsafe {
+            WinHttpSetOption(
+                request.as_raw(),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&mut disable_flags as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+
+        let (hdr_ptr, hdr_len) = match headers_wide.as_ref() {
+            Some(h) => (h.as_ptr(), u32::MAX),
+            None => (ptr::null(), 0),
+        };
+        // SAFETY: Request handle is valid; optional headers pointer is NUL-terminated UTF-16.
+        if unsafe { WinHttpSendRequest(request.as_raw(), hdr_ptr, hdr_len, ptr::null(), 0, 0, 0) }
+            == 0
+        {
+            return Err(last_win32_error("WinHttpSendRequest failed"));
+        }
+
+        // SAFETY: Valid sent request handle.
+        if unsafe { WinHttpReceiveResponse(request.as_raw(), ptr::null_mut()) } == 0 {
+            return Err(last_win32_error("WinHttpReceiveResponse failed"));
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size: u32 = core::mem::size_of::<u32>() as u32;
+        // SAFETY: `status_code` is a 4-byte u32 matching WINHTTP_QUERY_FLAG_NUMBER.
+        if unsafe {
+            WinHttpQueryHeaders(
+                request.as_raw(),
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                ptr::null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_size,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_win32_error("WinHttpQueryHeaders(status) failed"));
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            let loc = query_header_string(&request, WINHTTP_QUERY_LOCATION).ok_or_else(|| {
+                anyhow::anyhow!("Redirect HTTP {status_code} missing Location header")
+            })?;
+            current_url = if loc.starts_with('/') {
+                format!("https://{host}{loc}")
+            } else {
+                loc
+            };
+            continue;
+        }
+
+        if status_code != 200 {
+            anyhow::bail!("GitHub download returned HTTP {status_code}");
+        }
+
+        let content_length = query_header_string(&request, WINHTTP_QUERY_CONTENT_LENGTH)
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        return Ok((connect, request, content_length));
     }
 
-    let mut body = Vec::with_capacity(4096);
+    anyhow::bail!("Too many redirects while downloading GitHub release asset")
+}
+
+/// Fetches `https://api.github.com/repos/uuei/KuguaGC/releases/latest` over TLS via WinHTTP.
+pub fn fetch_github_latest_release_json(user_agent: &str) -> anyhow::Result<String> {
+    let session = open_proxy_aware_session(user_agent, 10_000)?;
+    let url = format!("https://{GITHUB_RELEASES_API_HOST}{GITHUB_RELEASES_API_PATH}");
+    let (_connect, request, _) = send_allowlisted_https_get(
+        &session,
+        &url,
+        "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
+        3,
+    )?;
+
+    let mut body = Vec::with_capacity(8192);
     loop {
         let mut avail: u32 = 0;
-        // SAFETY: Valid request handle; `avail` receives pending bytes count.
+        // SAFETY: Valid request handle.
         if unsafe { WinHttpQueryDataAvailable(request.as_raw(), &mut avail) } == 0 {
             return Err(last_win32_error("WinHttpQueryDataAvailable failed"));
         }
@@ -187,6 +289,228 @@ pub fn fetch_github_latest_release_json(user_agent: &str) -> anyhow::Result<Stri
     }
 
     String::from_utf8(body).map_err(|e| anyhow::anyhow!("Invalid UTF-8 from GitHub API: {e}"))
+}
+
+/// Downloads a small allowlisted HTTPS text asset (such as `.sha256` checksums).
+pub fn download_allowlisted_https_text(
+    url: &str,
+    user_agent: &str,
+    max_bytes: u64,
+) -> anyhow::Result<String> {
+    let session = open_proxy_aware_session(user_agent, 15_000)?;
+    let (_connect, request, _) = send_allowlisted_https_get(&session, url, "", 6)?;
+
+    let mut body = Vec::with_capacity(256);
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: Valid request handle.
+        if unsafe { WinHttpQueryDataAvailable(request.as_raw(), &mut avail) } == 0 {
+            return Err(last_win32_error("WinHttpQueryDataAvailable failed"));
+        }
+        if avail == 0 {
+            break;
+        }
+        let remaining = (max_bytes as usize).saturating_sub(body.len());
+        if remaining == 0 {
+            anyhow::bail!("Checksum file exceeded {max_bytes} byte safety cap");
+        }
+        let chunk_len = (avail as usize).min(remaining).min(8 * 1024);
+        let mut buf = vec![0u8; chunk_len];
+        let mut read: u32 = 0;
+        // SAFETY: `buf` has length `chunk_len` bytes writable.
+        if unsafe {
+            WinHttpReadData(
+                request.as_raw(),
+                buf.as_mut_ptr().cast(),
+                chunk_len as u32,
+                &mut read,
+            )
+        } == 0
+        {
+            return Err(last_win32_error("WinHttpReadData failed"));
+        }
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..read as usize]);
+    }
+    String::from_utf8(body).map_err(|e| anyhow::anyhow!("Invalid UTF-8 in checksum file: {e}"))
+}
+
+/// Streams a GitHub Release asset over allowlisted HTTPS directly to `dest_path` with live progress
+/// reporting and instantaneous cancellation. Deletes partial files automatically on cancel or error.
+pub fn download_allowlisted_https_to_file(
+    url: &str,
+    dest_path: &Path,
+    user_agent: &str,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> anyhow::Result<u64> {
+    if cancel.load(Ordering::Relaxed) {
+        anyhow::bail!("Update download cancelled");
+    }
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let session = open_proxy_aware_session(user_agent, 30_000)?;
+    let (_connect, request, content_len) = send_allowlisted_https_get(&session, url, "", 6)?;
+    let total_bytes = content_len.unwrap_or(0);
+    if total_bytes > max_bytes {
+        anyhow::bail!("Release package ({total_bytes} bytes) exceeds safety limit");
+    }
+
+    let file = File::create(dest_path)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_emit = Instant::now();
+    on_progress(0, total_bytes);
+
+    let result: anyhow::Result<u64> = (|| {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("Update download cancelled by user");
+            }
+            let mut avail: u32 = 0;
+            // SAFETY: Valid request handle.
+            if unsafe { WinHttpQueryDataAvailable(request.as_raw(), &mut avail) } == 0 {
+                return Err(last_win32_error("WinHttpQueryDataAvailable failed"));
+            }
+            if avail == 0 {
+                break;
+            }
+            let to_read = (avail as usize).min(buf.len());
+            let mut n: u32 = 0;
+            // SAFETY: `buf` has at least `to_read` writable bytes.
+            if unsafe {
+                WinHttpReadData(
+                    request.as_raw(),
+                    buf.as_mut_ptr().cast(),
+                    to_read as u32,
+                    &mut n,
+                )
+            } == 0
+            {
+                return Err(last_win32_error("WinHttpReadData failed"));
+            }
+            if n == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > max_bytes {
+                anyhow::bail!("Downloaded package exceeded {max_bytes} byte safety limit");
+            }
+            writer.write_all(&buf[..n as usize])?;
+            if last_emit.elapsed() >= Duration::from_millis(120) {
+                on_progress(downloaded, total_bytes);
+                last_emit = Instant::now();
+            }
+        }
+        writer.flush()?;
+        on_progress(downloaded, total_bytes.max(downloaded));
+        Ok(downloaded)
+    })();
+
+    drop(writer);
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    result
+}
+
+/// Applies a SHA-256 verified KuguaGC update automatically:
+/// - `InstallerExe`: elevates once via UAC and runs `KuguaGC-*-x64-setup.exe /S /LAUNCH`,
+///   silently upgrading binaries + `KuguaGCService` and automatically relaunching `KuguaGC.exe`.
+/// - `PortableZip`: safely extracts into a staging folder (Zip-Slip proof), spawns a hidden
+///   post-exit swap script that waits for the current PID to exit, updates binaries + rules
+///   (preserving `.portable`, `kugua-gc.toml`, and `operations.jsonl`), and restarts `KuguaGC.exe`.
+pub fn apply_verified_update(package_path: &Path, kind: UpdatePackageKind) -> anyhow::Result<()> {
+    match kind {
+        UpdatePackageKind::InstallerExe => {
+            let ext = package_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if !ext.eq_ignore_ascii_case("exe") {
+                anyhow::bail!("Refusing non-executable installer path");
+            }
+            let verb = to_wide_null_checked("runas")?;
+            let target = to_wide_null_checked(&package_path.to_string_lossy())?;
+            let params = to_wide_null_checked("/S /LAUNCH")?;
+            // SAFETY: NUL-terminated UTF-16 strings; runs SHA-256 verified official NSIS installer.
+            let rc = unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    verb.as_ptr(),
+                    target.as_ptr(),
+                    params.as_ptr(),
+                    ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            } as usize;
+            if rc <= 32 {
+                anyhow::bail!("Failed to launch elevated installer (ShellExecuteW code {rc})");
+            }
+            Ok(())
+        }
+        UpdatePackageKind::PortableZip => {
+            let current_exe = std::env::current_exe()?;
+            let install_dir = current_exe
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Cannot resolve portable install directory"))?;
+            let staging_dir = package_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Cannot resolve update staging directory"))?;
+            let extract_dir = staging_dir.join("extracted");
+            if extract_dir.exists() {
+                let _ = std::fs::remove_dir_all(&extract_dir);
+            }
+            extract_portable_zip_safely(package_path, &extract_dir)?;
+
+            // Locate the extracted payload root (handles flat zip or single top-level folder).
+            let payload_root = if extract_dir.join("KuguaGC.exe").exists() {
+                extract_dir.clone()
+            } else {
+                std::fs::read_dir(&extract_dir)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir() && p.join("KuguaGC.exe").exists())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("Extracted portable update archive is missing KuguaGC.exe")
+                    })?
+            };
+
+            let pid = std::process::id();
+            let script_path = staging_dir.join("apply-portable-update.cmd");
+            let src_s = payload_root.to_string_lossy().replace('"', "");
+            let dst_s = install_dir.to_string_lossy().replace('"', "");
+            let stage_s = staging_dir.to_string_lossy().replace('"', "");
+
+            let script = format!(
+                "@echo off\r\n\
+                 setlocal\r\n\
+                 set \"PID={pid}\"\r\n\
+                 for /L %%i in (1,1,30) do (\r\n\
+                   tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
+                   if errorlevel 1 goto apply\r\n\
+                   ping -n 2 127.0.0.1 >NUL\r\n\
+                 )\r\n\
+                 :apply\r\n\
+                 xcopy /E /Y /Q \"{src_s}\\*\" \"{dst_s}\\\" >NUL 2>&1\r\n\
+                 start \"\" \"{dst_s}\\KuguaGC.exe\"\r\n\
+                 rmdir /S /Q \"{stage_s}\" >NUL 2>&1\r\n"
+            );
+            std::fs::write(&script_path, script)?;
+
+            Command::new("cmd.exe")
+                .args(["/C", &script_path.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+            Ok(())
+        }
+    }
 }
 
 /// Opens a strictly allowlisted `https://github.com/uuei/KuguaGC/...` URL in the user's browser.

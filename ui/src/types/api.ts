@@ -234,6 +234,7 @@ export interface KuguaGcConfig {
   bento_order: string[];
   portable_mode: boolean;
   check_updates_on_startup: boolean;
+  auto_install_updates: boolean;
   memory: {
     auto_trim_enabled: boolean;
     mode: MemoryTrimMode;
@@ -290,6 +291,10 @@ export interface ReleaseInfo {
   published_at: string;
   notes_summary: string;
   is_newer: boolean;
+  asset_name?: string | null;
+  asset_size_bytes: number;
+  package_kind?: 'installer_exe' | 'portable_zip' | null;
+  can_auto_install: boolean;
 }
 
 export type UpdateStatePayload =
@@ -297,6 +302,22 @@ export type UpdateStatePayload =
   | { state: 'checking' }
   | { state: 'up_to_date'; current_version: string }
   | { state: 'available'; release: ReleaseInfo }
+  | {
+      state: 'downloading';
+      tag_name: string;
+      asset_name: string;
+      downloaded_bytes: number;
+      total_bytes: number;
+      percent: number;
+      speed_bps: number;
+    }
+  | { state: 'verifying'; tag_name: string; asset_name: string }
+  | {
+      state: 'installing';
+      tag_name: string;
+      asset_name: string;
+      package_kind: 'installer_exe' | 'portable_zip';
+    }
   | { state: 'error'; message: string };
 
 export interface BootstrapPayload {

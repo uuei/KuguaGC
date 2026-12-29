@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import NumberFlow from '@number-flow/react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -18,7 +19,7 @@ import {
 import { BezierEditor } from '../components/BezierEditor';
 import { GelSwitch, LiquidGlassCard, SegmentedControl } from '../components/MotionPrimitives';
 import { fireClickSpark } from '../components/LiquidGlassDefs';
-import { backend } from '../lib/bridge';
+import { backend, formatBytes } from '../lib/bridge';
 import { getStrings } from '../lib/i18n';
 import type {
   GlassMode,
@@ -40,6 +41,8 @@ export function SettingsPage({
   onSaveConfig,
   onRecoverFailClosed,
   onCheckUpdates,
+  onDownloadAndInstallUpdate,
+  onCancelUpdateDownload,
   onOpenReleaseUrl,
   onLivePreviewPatch,
 }: {
@@ -49,6 +52,8 @@ export function SettingsPage({
   onSaveConfig: (next: KuguaGcConfig) => Promise<void>;
   onRecoverFailClosed: (next: KuguaGcConfig) => Promise<void>;
   onCheckUpdates: () => Promise<void>;
+  onDownloadAndInstallUpdate: () => Promise<void>;
+  onCancelUpdateDownload: () => Promise<void>;
   onOpenReleaseUrl: (url: string) => Promise<void>;
   onLivePreviewPatch: (patch: Partial<Pick<KuguaGcConfig, 'theme' | 'glass_mode' | 'bezier_easing' | 'language'>>) => void;
 }) {
@@ -301,6 +306,15 @@ export function SettingsPage({
                 onChange: (v: boolean) =>
                   setDraft((prev) => ({ ...prev, check_updates_on_startup: v })),
               },
+              {
+                label:
+                  lang === 'zh_cn'
+                    ? '发现新版时全自动下载、校验 SHA-256 并静默安装重启'
+                    : 'Auto-download, verify SHA-256 & install updates automatically',
+                val: draft.auto_install_updates,
+                onChange: (v: boolean) =>
+                  setDraft((prev) => ({ ...prev, auto_install_updates: v })),
+              },
             ].map((row) => (
               <div key={row.label} className="flex items-center justify-between gap-3">
                 <span className="text-xs t2">{row.label}</span>
@@ -518,106 +532,220 @@ export function SettingsPage({
         </LiquidGlassCard>
       </div>
 
-      {/* Row 3: About KuguaGC & GitHub Releases Auto-Update (ONLY here in Settings!) */}
-      <LiquidGlassCard beam className="p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-        <div className="relative z-10 flex items-center gap-4">
-          <img
-            src="./avatar.png"
-            alt="KuguaGC"
-            className="w-16 h-16 rounded-2xl object-cover shadow-lg border border-white/50 shrink-0"
-          />
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <span className="text-lg font-bold t1">KuguaGC</span>
-              <span
-                className="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-sky-500/15 border border-sky-400/40"
-                style={{ color: 'var(--accent-blue)' }}
-              >
-                v{status.version}
-              </span>
+      {/* Row 3: About KuguaGC & Real In-App Auto-Download + SHA-256 Verify + Auto-Install */}
+      <LiquidGlassCard beam className="p-5 space-y-4">
+        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+          <div className="flex items-center gap-4">
+            <img
+              src="./avatar.png"
+              alt="KuguaGC"
+              className="w-16 h-16 rounded-2xl object-cover shadow-lg border border-white/50 shrink-0"
+            />
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="text-lg font-bold t1">KuguaGC</span>
+                <span
+                  className="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-sky-500/15 border border-sky-400/40"
+                  style={{ color: 'var(--accent-blue)' }}
+                >
+                  v{status.version}
+                </span>
+              </div>
+              <div className="text-xs t2">
+                {lang === 'zh_cn'
+                  ? 'AI 时代 Windows 11 液态玻璃系统效能与空间治理套件 · Rust 零 Unsafe 安全内核'
+                  : 'Liquid Glass Windows 11 system performance & storage suite · Zero-unsafe Rust core'}
+              </div>
+              <div className="text-[11px] t3 flex flex-wrap items-center gap-3">
+                <span>Author: {status.author}</span>
+                <span>License: MIT / Apache-2.0</span>
+                <button
+                  type="button"
+                  onClick={() => void onOpenReleaseUrl(REPO_URL)}
+                  className="hover:underline inline-flex items-center gap-1 cursor-pointer"
+                  style={{ color: 'var(--accent-blue)' }}
+                >
+                  <span>github.com/uuei/KuguaGC</span>
+                  <ExternalLink size={11} />
+                </button>
+              </div>
             </div>
-            <div className="text-xs t2">
-              {lang === 'zh_cn'
-                ? 'AI 时代 Windows 11 液态玻璃系统效能与空间治理套件 · Rust 零 Unsafe 安全内核'
-                : 'Liquid Glass Windows 11 system performance & storage suite · Zero-unsafe Rust core'}
-            </div>
-            <div className="text-[11px] t3 flex flex-wrap items-center gap-3">
-              <span>Author: {status.author}</span>
-              <span>License: MIT / Apache-2.0</span>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            {updateState.state === 'available' && (
               <button
                 type="button"
-                onClick={() => void onOpenReleaseUrl(REPO_URL)}
-                className="hover:underline inline-flex items-center gap-1 cursor-pointer"
-                style={{ color: 'var(--accent-blue)' }}
+                onClick={(e) => {
+                  fireClickSpark(e.clientX, e.clientY, draft.theme);
+                  if (updateState.release.can_auto_install) {
+                    void onDownloadAndInstallUpdate();
+                  } else {
+                    void onOpenReleaseUrl(updateState.release.html_url);
+                  }
+                }}
+                className="btn-primary shimmer-bar px-4 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
               >
-                <span>github.com/uuei/KuguaGC</span>
-                <ExternalLink size={11} />
+                <Download size={14} />
+                <span>
+                  {updateState.release.can_auto_install
+                    ? lang === 'zh_cn'
+                      ? `自动下载并安装 ${updateState.release.tag_name}`
+                      : `Auto-Update to ${updateState.release.tag_name}`
+                    : lang === 'zh_cn'
+                      ? `发现新版 ${updateState.release.tag_name}`
+                      : `View ${updateState.release.tag_name}`}
+                </span>
               </button>
-            </div>
+            )}
+
+            <button
+              type="button"
+              disabled={
+                updateState.state === 'checking' ||
+                updateState.state === 'downloading' ||
+                updateState.state === 'verifying' ||
+                updateState.state === 'installing'
+              }
+              onClick={() => void onCheckUpdates()}
+              className="btn-glass px-4 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              {updateState.state === 'checking' ? (
+                <Loader2 size={14} className="animate-spin" />
+              ) : updateState.state === 'up_to_date' ? (
+                <CheckCircle2 size={14} style={{ color: 'var(--accent-emerald)' }} />
+              ) : (
+                <RefreshCw size={14} />
+              )}
+              <span>
+                {updateState.state === 'checking'
+                  ? lang === 'zh_cn'
+                    ? '正在检查新版本…'
+                    : 'Checking…'
+                  : updateState.state === 'up_to_date'
+                    ? lang === 'zh_cn'
+                      ? `已是最新 (v${updateState.current_version})`
+                      : `Up to date (v${updateState.current_version})`
+                    : lang === 'zh_cn'
+                      ? '检查更新'
+                      : 'Check for Updates'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={saving}
+              onClick={(e) => void handleSaveAll(e)}
+              className="btn-primary shimmer-bar px-5 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+            >
+              {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+              <span>{s.saveSettings}</span>
+            </button>
           </div>
         </div>
 
-        <div className="relative z-10 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-          {updateState.state === 'available' && (
+        {/* Rich In-App Auto-Update Panel (Available / Downloading / Verifying / Installing) */}
+        {updateState.state === 'available' && (
+          <div className="relative z-10 glass-sub p-3.5 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-bold t1">
+                  {lang === 'zh_cn'
+                    ? `新版本 ${updateState.release.tag_name} 已就绪（无需打开浏览器）`
+                    : `Version ${updateState.release.tag_name} ready for in-app install`}
+                </span>
+                {updateState.release.asset_size_bytes > 0 && (
+                  <span className="font-mono t3">{formatBytes(updateState.release.asset_size_bytes)}</span>
+                )}
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 border border-emerald-500/35"
+                  style={{ color: 'var(--accent-emerald)' }}
+                >
+                  {updateState.release.package_kind === 'portable_zip'
+                    ? lang === 'zh_cn'
+                      ? '便携版免 UAC 无缝替换 · SHA-256 校验'
+                      : 'Portable Hot-Swap · SHA-256 Verified'
+                    : lang === 'zh_cn'
+                      ? '安装版静默升级重启 · SHA-256 校验'
+                      : 'Silent Upgrade & Relaunch · SHA-256 Verified'}
+                </span>
+              </div>
+              {updateState.release.notes_summary && (
+                <div className="text-[11px] t2 line-clamp-2 whitespace-pre-line">
+                  {updateState.release.notes_summary}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => void onOpenReleaseUrl(updateState.release.html_url)}
-              className="btn-primary px-4 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
+              className="btn-glass px-3 py-1.5 rounded-xl text-[11px] font-medium shrink-0 inline-flex items-center gap-1"
             >
-              <Download size={14} />
-              <span>
-                {lang === 'zh_cn'
-                  ? `发现新版 ${updateState.release.tag_name} · 前往下载`
-                  : `Download ${updateState.release.tag_name}`}
-              </span>
+              <span>{lang === 'zh_cn' ? '查看更新说明' : 'Release Notes'}</span>
+              <ExternalLink size={11} />
             </button>
-          )}
+          </div>
+        )}
 
-          <button
-            type="button"
-            disabled={updateState.state === 'checking'}
-            onClick={() => void onCheckUpdates()}
-            className="btn-glass px-4 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-          >
-            {updateState.state === 'checking' ? (
-              <Loader2 size={14} className="animate-spin" />
-            ) : updateState.state === 'up_to_date' ? (
-              <CheckCircle2 size={14} style={{ color: 'var(--accent-emerald)' }} />
-            ) : (
-              <RefreshCw size={14} />
-            )}
-            <span>
-              {updateState.state === 'checking'
+        {updateState.state === 'downloading' && (
+          <div className="relative z-10 glass-sub p-3.5 rounded-2xl space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 font-semibold t1">
+                <Loader2 size={14} className="animate-spin" style={{ color: 'var(--accent-blue)' }} />
+                <span>
+                  {lang === 'zh_cn'
+                    ? `正在应用内下载 ${updateState.tag_name} (${updateState.asset_name})…`
+                    : `Downloading ${updateState.tag_name} (${updateState.asset_name})…`}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="font-mono font-bold flex items-baseline" style={{ color: 'var(--accent-blue)' }}>
+                  <NumberFlow value={updateState.percent} />
+                  <span>%</span>
+                </span>
+                <span className="text-[11px] font-mono t3">
+                  {formatBytes(updateState.downloaded_bytes)} / {formatBytes(updateState.total_bytes)}
+                  {updateState.speed_bps > 0 ? ` · ${formatBytes(updateState.speed_bps)}/s` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void onCancelUpdateDownload()}
+                  className="btn-danger px-2.5 py-1 rounded-lg text-[11px] font-semibold"
+                >
+                  {lang === 'zh_cn' ? '取消下载' : 'Cancel'}
+                </button>
+              </div>
+            </div>
+            <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--track-bg)' }}>
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-emerald-400 shimmer-bar"
+                style={{ width: `${Math.max(3, updateState.percent)}%`, transition: 'width 0.2s ease' }}
+              />
+            </div>
+          </div>
+        )}
+
+        {(updateState.state === 'verifying' || updateState.state === 'installing') && (
+          <div className="relative z-10 glass-sub p-3.5 rounded-2xl flex items-center gap-2.5 text-xs font-semibold">
+            <Loader2 size={15} className="animate-spin" style={{ color: 'var(--accent-emerald)' }} />
+            <span style={{ color: 'var(--accent-emerald)' }}>
+              {updateState.state === 'verifying'
                 ? lang === 'zh_cn'
-                  ? '正在检查 GitHub Releases…'
-                  : 'Checking Releases…'
-                : updateState.state === 'up_to_date'
-                  ? lang === 'zh_cn'
-                    ? `已是最新 (v${updateState.current_version})`
-                    : `Up to date (v${updateState.current_version})`
-                  : lang === 'zh_cn'
-                    ? '检查 GitHub 更新'
-                    : 'Check for Updates'}
+                  ? `下载完成，正在严格校验 ${updateState.asset_name} 的 SHA-256 完整性…`
+                  : `Verifying SHA-256 integrity of ${updateState.asset_name}…`
+                : lang === 'zh_cn'
+                  ? `SHA-256 校验通过！正在自动安装 ${updateState.tag_name} 并重启 KuguaGC…`
+                  : `SHA-256 verified! Installing ${updateState.tag_name} and restarting KuguaGC…`}
             </span>
-          </button>
-
-          <button
-            type="button"
-            disabled={saving}
-            onClick={(e) => void handleSaveAll(e)}
-            className="btn-primary shimmer-bar px-5 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-          >
-            {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-            <span>{s.saveSettings}</span>
-          </button>
-        </div>
+          </div>
+        )}
       </LiquidGlassCard>
 
       {updateState.state === 'error' && (
         <div className="text-xs px-2" style={{ color: 'var(--accent-amber)' }}>
           {lang === 'zh_cn'
-            ? `更新检查提示：${updateState.message}（已自动尝试系统代理，如网络受限可稍后再试）`
-            : `Update check: ${updateState.message}`}
+            ? `更新提示：${updateState.message}（已自动继承系统代理，如网络波动可稍后重试）`
+            : `Updater: ${updateState.message}`}
         </div>
       )}
     </div>

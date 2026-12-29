@@ -211,6 +211,62 @@ pub fn open_github_release_url(url: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Downloads a small allowlisted HTTPS text asset (such as `.sha256` checksums).
+pub fn download_update_text(url: &str, user_agent: &str, max_bytes: u64) -> anyhow::Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        win::update::download_allowlisted_https_text(url, user_agent, max_bytes)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (url, user_agent, max_bytes);
+        anyhow::bail!("In-app WinHTTP update downloads run on Windows hosts")
+    }
+}
+
+/// Streams a GitHub Releases update asset to disk with real-time progress and instant cancellation.
+pub fn download_update_file(
+    url: &str,
+    dest_path: &std::path::Path,
+    user_agent: &str,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> anyhow::Result<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        win::update::download_allowlisted_https_to_file(
+            url,
+            dest_path,
+            user_agent,
+            max_bytes,
+            cancel,
+            on_progress,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (url, dest_path, user_agent, max_bytes, cancel, on_progress);
+        anyhow::bail!("In-app WinHTTP update downloads run on Windows hosts")
+    }
+}
+
+/// Applies a SHA-256 verified KuguaGC update automatically (NSIS `/S /LAUNCH` or Portable hot-swap).
+pub fn apply_verified_update(
+    package_path: &std::path::Path,
+    kind: kugua_domain::update::UpdatePackageKind,
+) -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        win::update::apply_verified_update(package_path, kind)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (package_path, kind);
+        anyhow::bail!("Automatic update installation runs on Windows hosts")
+    }
+}
+
 /// Cross-platform RAII guard for low-IO / low-CPU background scanning threads.
 pub struct BackgroundIoGuard {
     #[cfg(target_os = "windows")]
