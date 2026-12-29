@@ -6,6 +6,7 @@ pub mod memory;
 pub mod pipe;
 pub mod process;
 pub mod service;
+pub mod update;
 
 use std::path::Path;
 use uuei_domain::types::{

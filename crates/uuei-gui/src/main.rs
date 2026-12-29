@@ -22,9 +22,9 @@ fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1120.0, 720.0])
-        .with_min_inner_size([860.0, 560.0])
-        .with_title("UueiPulse by uuei");
+        .with_inner_size([1160.0, 740.0])
+        .with_min_inner_size([920.0, 600.0])
+        .with_title("UueiPulse");
     if let Some((rgba, width, height)) = uuei_tray::decode_app_window_icon_rgba() {
         viewport = viewport.with_icon(eframe::egui::IconData {
             rgba,
@@ -38,6 +38,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport,
+        centered: true,
         ..Default::default()
     };
 

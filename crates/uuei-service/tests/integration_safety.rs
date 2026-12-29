@@ -1349,3 +1349,94 @@ fn r4_system_temp_container_per_file_idle_filter_and_interactive_disk_executor()
     assert!(merged[0].timestamp >= merged[1].timestamp);
     assert!(merged[1].timestamp >= merged[2].timestamp);
 }
+
+#[test]
+fn r5_fast_cleanup_scan_reports_progress_and_honors_cancel() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use uuei_domain::disk::{scan_cleanup_candidates_with_progress, ScanProgress};
+
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("npm-cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    for i in 0..600 {
+        std::fs::write(cache_dir.join(format!("blob_{i}.bin")), vec![7u8; 256]).unwrap();
+    }
+
+    let mut env_map = HashMap::new();
+    env_map.insert(
+        "LOCALAPPDATA".to_string(),
+        tmp.path().to_string_lossy().into_owned(),
+    );
+
+    let mut pack = RulePack::builtin();
+    pack.disk_rules.retain(|r| r.id == "dev.pkg.caches");
+    pack.disk_rules[0].min_idle_days = 0;
+
+    let hal = MockSystemHal::new(true);
+    let wl = WhitelistState::Healthy(UueiPulseConfig::default());
+    let validator = SafetyValidator::new(&pack, env_map.clone());
+
+    let progress = Arc::new(Mutex::new(ScanProgress::default()));
+    let cancel = AtomicBool::new(false);
+    let cands = scan_cleanup_candidates_with_progress(
+        &pack,
+        &[],
+        &wl,
+        &validator,
+        &hal,
+        &env_map,
+        Some(&progress),
+        Some(&cancel),
+    );
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].estimated_bytes, 600 * 256);
+    {
+        let p = progress.lock().unwrap();
+        assert!(!p.cancelled);
+        assert!(p.files_scanned >= 600);
+        assert_eq!(p.completed_rules, p.total_rules);
+        assert_eq!(p.bytes_found, 600 * 256);
+    }
+
+    // Immediate cancellation must abort cleanly with cancelled=true.
+    let cancel_now = AtomicBool::new(true);
+    let cancelled_cands = scan_cleanup_candidates_with_progress(
+        &pack,
+        &[],
+        &wl,
+        &validator,
+        &hal,
+        &env_map,
+        Some(&progress),
+        Some(&cancel_now),
+    );
+    assert!(cancelled_cands.is_empty());
+    assert!(progress.lock().unwrap().cancelled);
+}
+
+#[test]
+fn r5_v1_0_0_config_without_update_flag_loads_healthy() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("uuei-pulse.toml");
+    // Exact v1.0.0 schema without the new `check_updates_on_startup` field.
+    let old_toml = r#"
+schema_version = 1
+language = "zh_cn"
+ui_mode = "simple"
+portable_mode = false
+
+[whitelist]
+excluded_processes = ["obs64.exe"]
+excluded_paths = []
+disabled_rule_ids = []
+"#;
+    std::fs::write(&cfg_path, old_toml).unwrap();
+    let wl = WhitelistState::load_fail_closed(&cfg_path);
+    assert!(
+        wl.is_healthy(),
+        "v1.0.0 config must remain Healthy on upgrade, got: {:?}",
+        wl.failure_reason()
+    );
+    assert!(wl.config().check_updates_on_startup);
+}

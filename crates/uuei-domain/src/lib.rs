@@ -14,6 +14,7 @@ pub mod mft_parser;
 pub mod rules;
 pub mod safety;
 pub mod types;
+pub mod update;
 
 pub const APP_NAME: &str = "UueiPulse";
 pub const APP_AUTHOR: &str = "uuei";

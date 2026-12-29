@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 use uuei_domain::audit::{AuditJournal, AuditRecord};
 use uuei_domain::config::{AppPaths, UueiPulseConfig, WhitelistState};
 use uuei_domain::disk::{
-    execute_validated_plan_with_tracker, find_duplicate_files, scan_cleanup_candidates,
-    scan_directory_treemap_fallback, scan_wsl_vhdx,
+    execute_validated_plan_with_tracker, find_duplicate_files,
+    scan_cleanup_candidates_with_progress, scan_directory_treemap_fallback, scan_wsl_vhdx,
+    ScanProgress,
 };
 use uuei_domain::governor::EcoQoSTracker;
 use uuei_domain::lineage::{scan_shadow_processes, ProcessLineageGraph};
@@ -961,19 +962,30 @@ impl GovernorRuntime {
     }
 
     fn cmd_scan_cleanup(&self) -> IpcResult {
+        self.scan_cleanup_with_progress(None, None)
+    }
+
+    /// Runs cleanup scan with optional live progress reporting and cancellation flag.
+    pub fn scan_cleanup_with_progress(
+        &self,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        cancel: Option<&AtomicBool>,
+    ) -> IpcResult {
         let (wl, winapp2) = {
             let Ok(inner) = self.state.lock() else {
                 return err_res("LOCK_ERROR", "State lock poisoned");
             };
             (inner.whitelist.clone(), inner.winapp2_rules.clone())
         };
-        let candidates = scan_cleanup_candidates(
+        let candidates = scan_cleanup_candidates_with_progress(
             &self.rule_pack,
             &winapp2,
             &wl,
             &self.validator,
             self.hal.as_ref(),
             &self.env_map,
+            progress,
+            cancel,
         );
         IpcResult::CleanupCandidates(candidates)
     }
@@ -1331,14 +1343,25 @@ impl InteractiveDiskExecutor {
     }
 
     pub fn scan_cleanup(&self, whitelist: &WhitelistState) -> IpcResult {
+        self.scan_cleanup_with_progress(whitelist, None, None)
+    }
+
+    pub fn scan_cleanup_with_progress(
+        &self,
+        whitelist: &WhitelistState,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        cancel: Option<&AtomicBool>,
+    ) -> IpcResult {
         let winapp2 = load_winapp2_rules(whitelist.config().cleanup.winapp2_path.as_deref());
-        let candidates = scan_cleanup_candidates(
+        let candidates = scan_cleanup_candidates_with_progress(
             &self.rule_pack,
             &winapp2,
             whitelist,
             &self.validator,
             self.hal.as_ref(),
             &self.env_map,
+            progress,
+            cancel,
         );
         IpcResult::CleanupCandidates(candidates)
     }

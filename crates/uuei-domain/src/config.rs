@@ -144,6 +144,10 @@ impl WhitelistConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Strict on-disk config wrapper: requires explicit `schema_version` and `[whitelist]` section
 /// so empty/0-byte or truncated files NEVER silently fall back to `Healthy(default)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,6 +160,8 @@ pub struct UueiPulseConfig {
     pub ui_mode: UiMode,
     #[serde(default)]
     pub portable_mode: bool,
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
     #[serde(default)]
     pub memory: MemoryPolicyConfig,
     #[serde(default)]
@@ -172,6 +178,7 @@ impl Default for UueiPulseConfig {
             language: Language::ZhCn,
             ui_mode: UiMode::Simple,
             portable_mode: false,
+            check_updates_on_startup: true,
             memory: MemoryPolicyConfig::default(),
             governor: GovernorPolicyConfig::default(),
             cleanup: CleanupPolicyConfig::default(),

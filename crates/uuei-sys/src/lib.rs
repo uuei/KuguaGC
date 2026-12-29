@@ -176,3 +176,37 @@ pub fn relaunch_self_elevated() -> anyhow::Result<()> {
         anyhow::bail!("UAC elevation relaunch is only available on Windows")
     }
 }
+
+/// Queries GitHub Releases (`uuei/UueiPulse`) over TLS using proxy-aware Windows WinHTTP
+/// and compares the latest tag against `current_version`.
+pub fn check_github_latest_release(
+    current_version: &str,
+) -> anyhow::Result<uuei_domain::update::ReleaseInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        let ua = format!("UueiPulse/{current_version}");
+        let body = win::update::fetch_github_latest_release_json(&ua)?;
+        uuei_domain::update::parse_github_latest_release_json(&body, current_version)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = current_version;
+        anyhow::bail!("Automatic GitHub Releases check uses Windows WinHTTP on Windows hosts")
+    }
+}
+
+/// Opens a strictly allowlisted `https://github.com/uuei/UueiPulse/...` URL in the default browser.
+pub fn open_github_release_url(url: &str) -> anyhow::Result<()> {
+    if !uuei_domain::update::is_safe_github_release_url(url) {
+        anyhow::bail!("Refusing non-allowlisted release URL");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win::update::open_github_release_url(url)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+        anyhow::bail!("Opening release URL is supported on Windows desktop sessions")
+    }
+}

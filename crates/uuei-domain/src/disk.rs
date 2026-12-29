@@ -13,10 +13,65 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const MAX_DUPLICATE_FILES_SCAN: usize = 250_000;
 const MAX_FALLBACK_TREE_DEPTH: usize = 128;
+const MAX_SCAN_FILES_PER_TARGET: usize = 120_000;
+const EXPLICIT_FILE_LIST_THRESHOLD: usize = 2_000;
+
+/// Live progress telemetry emitted while `scan_cleanup_candidates_with_progress` runs.
+#[derive(Debug, Clone, Default)]
+pub struct ScanProgress {
+    pub current_label_zh: String,
+    pub current_label_en: String,
+    pub completed_rules: usize,
+    pub total_rules: usize,
+    pub files_scanned: u64,
+    pub candidates_found: usize,
+    pub bytes_found: u64,
+    pub cancelled: bool,
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn update_progress_rule(
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    label_zh: &str,
+    label_en: &str,
+    completed_rules: usize,
+    total_rules: usize,
+    candidates_found: usize,
+    bytes_found: u64,
+) {
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            p.current_label_zh.clear();
+            p.current_label_zh.push_str(label_zh);
+            p.current_label_en.clear();
+            p.current_label_en.push_str(label_en);
+            p.completed_rules = completed_rules;
+            p.total_rules = total_rules;
+            p.candidates_found = candidates_found;
+            p.bytes_found = bytes_found;
+        }
+    }
+}
+
+fn add_progress_files(progress: Option<&Arc<Mutex<ScanProgress>>>, delta_files: u64) {
+    if delta_files == 0 {
+        return;
+    }
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            p.files_scanned = p.files_scanned.saturating_add(delta_files);
+        }
+    }
+}
 
 /// Scans built-in AI/Dev TOML rules, dormant project artifacts, and Winapp2.ini rules
 /// into read-only `CleanupCandidate` entries (never deletes during scan!).
@@ -30,6 +85,33 @@ pub fn scan_cleanup_candidates(
     hal: &dyn SystemHal,
     env_map: &HashMap<String, String>,
 ) -> Vec<CleanupCandidate> {
+    scan_cleanup_candidates_with_progress(
+        rule_pack,
+        winapp2_rules,
+        whitelist,
+        validator,
+        hal,
+        env_map,
+        None,
+        None,
+    )
+}
+
+/// High-speed, cancellable cleanup scanner with real-time `ScanProgress` updates.
+/// Validates each target root directory once via full OS canonicalization & ancestor reparse checks,
+/// prunes symlink/junction subdirectories via `jwalk::process_read_dir`, and validates child entries
+/// using fast in-memory policy checks (eliminating per-file `CreateFileW` syscall storms during scan).
+#[allow(clippy::too_many_arguments)]
+pub fn scan_cleanup_candidates_with_progress(
+    rule_pack: &RulePack,
+    winapp2_rules: &[Winapp2Entry],
+    whitelist: &WhitelistState,
+    validator: &SafetyValidator,
+    hal: &dyn SystemHal,
+    env_map: &HashMap<String, String>,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    cancel: Option<&AtomicBool>,
+) -> Vec<CleanupCandidate> {
     let cfg = whitelist.config();
     let disabled: std::collections::HashSet<&str> = cfg
         .whitelist
@@ -37,14 +119,62 @@ pub fn scan_cleanup_candidates(
         .iter()
         .map(String::as_str)
         .collect();
+    let compiled_excludes = validator.compile_excluded_paths(whitelist);
     let mut candidates = Vec::new();
+    let mut total_found_bytes = 0u64;
     let now = SystemTime::now();
+
+    let enabled_disk_count = rule_pack
+        .disk_rules
+        .iter()
+        .filter(|r| !disabled.contains(r.id.as_str()) && r.category != CleanupCategory::WslDocker)
+        .count();
+    let enabled_winapp2_count = winapp2_rules
+        .iter()
+        .filter(|e| !disabled.contains(e.id.as_str()) && e.risk != RiskLevel::Protected)
+        .count();
+    let total_rules = (enabled_disk_count + enabled_winapp2_count).max(1);
+    let mut completed_rules = 0usize;
+
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            *p = ScanProgress {
+                current_label_zh: "正在准备扫描规则…".to_string(),
+                current_label_en: "Preparing cleanup rules…".to_string(),
+                completed_rules: 0,
+                total_rules,
+                files_scanned: 0,
+                candidates_found: 0,
+                bytes_found: 0,
+                cancelled: false,
+            };
+        }
+    }
 
     // 1. Path-based AI/Dev/System rules
     for rule in &rule_pack.disk_rules {
         if disabled.contains(rule.id.as_str()) || rule.category == CleanupCategory::WslDocker {
             continue;
         }
+        if is_cancelled(cancel) {
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.cancelled = true;
+                }
+            }
+            break;
+        }
+
+        update_progress_rule(
+            progress,
+            &rule.name_zh,
+            &rule.name_en,
+            completed_rules,
+            total_rules,
+            candidates.len(),
+            total_found_bytes,
+        );
+
         if rule.category == CleanupCategory::DevArtifacts && !rule.artifact_dirs.is_empty() {
             let dormant = scan_dormant_project_artifacts(
                 &cfg.cleanup.project_scan_roots,
@@ -52,9 +182,16 @@ pub fn scan_cleanup_candidates(
                 cfg.cleanup.dormant_project_days,
                 whitelist,
                 validator,
+                &compiled_excludes,
                 hal,
+                progress,
+                cancel,
             );
+            for c in &dormant {
+                total_found_bytes = total_found_bytes.saturating_add(c.estimated_bytes);
+            }
             candidates.extend(dormant);
+            completed_rules += 1;
             continue;
         }
 
@@ -66,10 +203,16 @@ pub fn scan_cleanup_candidates(
 
         let mut seen_rule_paths = std::collections::HashSet::new();
         for raw_tpl in &rule.paths {
+            if is_cancelled(cancel) {
+                break;
+            }
             let Some(expanded) = expand_env_template(raw_tpl, env_map) else {
                 continue;
             };
             for target_path in expand_single_wildcard_path(&expanded) {
+                if is_cancelled(cancel) {
+                    break;
+                }
                 let norm_key = normalize_path_for_policy(&target_path.to_string_lossy());
                 if norm_key.is_empty() || !seen_rule_paths.insert(norm_key.clone()) {
                     continue;
@@ -83,8 +226,8 @@ pub fn scan_cleanup_candidates(
 
                 // SystemTemp roots (`%TEMP%`, `%LOCALAPPDATA%\Temp`) are intentionally listed in
                 // `protected_exact_roots` so the directory itself is NEVER deleted, while aged child
-                // files inside them ARE cleanable. Validate syntax + non-reparse on the container,
-                // then validate EVERY individual child file inside `collect_path_files_safely`!
+                // files inside them ARE cleanable. Validate syntax + non-reparse + canonical path on
+                // the container once, then validate child entries fast in-memory during scan!
                 let is_temp_container =
                     rule.category == CleanupCategory::SystemTemp && meta.is_dir();
                 if is_temp_container {
@@ -109,20 +252,27 @@ pub fn scan_cleanup_candidates(
                     now,
                     validator,
                     whitelist,
-                    hal,
+                    &compiled_excludes,
+                    progress,
+                    cancel,
                 );
                 if size_bytes == 0 || matched_files.is_empty() {
                     continue;
                 }
 
-                // Always emit explicit file-level `matched_files` when scanning a SystemTemp container,
-                // when `exclude_globs` or `min_idle_days > 0` are active, or when any file was skipped,
-                // so newer files, excluded files, and the `%TEMP%` root itself are ALWAYS preserved!
+                // Always emit explicit file-level `matched_files` when:
+                // - scanning a SystemTemp container (root directory itself MUST NEVER be deleted),
+                // - any file was skipped (newer than `min_idle_days`, excluded, protected, symlink, or hit scan cap),
+                // - `exclude_globs` is non-empty, or
+                // - `effective_idle > 0` with a modest file list (<= EXPLICIT_FILE_LIST_THRESHOLD).
+                // When every file in a huge non-temp cache dir is already idle with zero exclusions
+                // and zero skipped files, directory-level Recycle Bin deletion is 1000x faster!
                 let explicit_files = if meta.is_dir()
                     && (is_temp_container
                         || skipped_any
-                        || effective_idle > 0
-                        || !rule.exclude_globs.is_empty())
+                        || !rule.exclude_globs.is_empty()
+                        || (effective_idle > 0
+                            && matched_files.len() <= EXPLICIT_FILE_LIST_THRESHOLD))
                 {
                     matched_files
                 } else {
@@ -133,6 +283,7 @@ pub fn scan_cleanup_candidates(
                 let requires_elevation =
                     norm_slash.contains("/programdata/") || norm_slash.contains("/windows/");
 
+                total_found_bytes = total_found_bytes.saturating_add(size_bytes);
                 candidates.push(CleanupCandidate {
                     id: format!("{}::{}", rule.id, target_path.to_string_lossy()),
                     rule_id: rule.id.clone(),
@@ -153,6 +304,7 @@ pub fn scan_cleanup_candidates(
                 });
             }
         }
+        completed_rules += 1;
     }
 
     // 2. Winapp2.ini rules (honoring DetectFile, FileKey patterns, ExcludeKey, and REMOVESELF!)
@@ -160,6 +312,25 @@ pub fn scan_cleanup_candidates(
         if disabled.contains(entry.id.as_str()) || entry.risk == RiskLevel::Protected {
             continue;
         }
+        if is_cancelled(cancel) {
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.cancelled = true;
+                }
+            }
+            break;
+        }
+
+        update_progress_rule(
+            progress,
+            &entry.name,
+            &entry.name,
+            completed_rules,
+            total_rules,
+            candidates.len(),
+            total_found_bytes,
+        );
+
         // Honor DetectFile gating when DetectFile entries are present and no Detect reg keys override.
         if !entry.detect_files.is_empty() && entry.detect_reg_keys.is_empty() {
             let any_detected = entry.detect_files.iter().any(|df| {
@@ -172,6 +343,7 @@ pub fn scan_cleanup_candidates(
                     .unwrap_or(false)
             });
             if !any_detected {
+                completed_rules += 1;
                 continue;
             }
         }
@@ -179,10 +351,16 @@ pub fn scan_cleanup_candidates(
         let expanded_excludes = expand_winapp2_excludes(&entry.exclude_keys, env_map);
 
         for fk in &entry.file_keys {
+            if is_cancelled(cancel) {
+                break;
+            }
             let Some(base_expanded) = expand_env_template(&fk.base_path, env_map) else {
                 continue;
             };
             for target_dir in expand_single_wildcard_path(&base_expanded) {
+                if is_cancelled(cancel) {
+                    break;
+                }
                 if !target_dir.exists() {
                     continue;
                 }
@@ -200,7 +378,9 @@ pub fn scan_cleanup_candidates(
                     now,
                     validator,
                     whitelist,
-                    hal,
+                    &compiled_excludes,
+                    progress,
+                    cancel,
                 );
                 if bytes == 0 || matched_files.is_empty() {
                     continue;
@@ -212,6 +392,7 @@ pub fn scan_cleanup_candidates(
                     && expanded_excludes.is_empty()
                     && fk.patterns.iter().any(|p| p == "*.*" || p == "*");
 
+                total_found_bytes = total_found_bytes.saturating_add(bytes);
                 candidates.push(CleanupCandidate {
                     id: format!("{}::{}", entry.id, target_dir.to_string_lossy()),
                     rule_id: entry.id.clone(),
@@ -248,24 +429,42 @@ pub fn scan_cleanup_candidates(
                 });
             }
         }
+        completed_rules += 1;
     }
+
+    update_progress_rule(
+        progress,
+        "扫描完成",
+        "Scan complete",
+        total_rules,
+        total_rules,
+        candidates.len(),
+        total_found_bytes,
+    );
 
     candidates.sort_by_key(|a| std::cmp::Reverse(a.estimated_bytes));
     candidates
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_dormant_project_artifacts(
     roots: &[PathBuf],
     rule: &crate::rules::DiskRule,
     min_idle_days: u64,
     whitelist: &WhitelistState,
     validator: &SafetyValidator,
+    compiled_excludes: &[String],
     hal: &dyn SystemHal,
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    cancel: Option<&AtomicBool>,
 ) -> Vec<CleanupCandidate> {
     let now = SystemTime::now();
     let mut found = Vec::new();
 
     for root in roots {
+        if is_cancelled(cancel) {
+            break;
+        }
         if !root.exists() {
             continue;
         }
@@ -275,6 +474,9 @@ fn scan_dormant_project_artifacts(
             .into_iter()
             .flatten()
         {
+            if is_cancelled(cancel) {
+                break;
+            }
             if !entry.file_type().is_dir() {
                 continue;
             }
@@ -294,6 +496,9 @@ fn scan_dormant_project_artifacts(
             let git_dirty = detect_git_dirty_heuristic(&dir_path);
 
             for art in &rule.artifact_dirs {
+                if is_cancelled(cancel) {
+                    break;
+                }
                 let art_path = dir_path.join(art);
                 if !art_path.is_dir() {
                     continue;
@@ -311,7 +516,9 @@ fn scan_dormant_project_artifacts(
                     now,
                     validator,
                     whitelist,
-                    hal,
+                    compiled_excludes,
+                    progress,
+                    cancel,
                 );
                 if bytes < 1024 * 1024 {
                     continue;
@@ -1509,7 +1716,9 @@ fn collect_path_files_safely(
     now: SystemTime,
     validator: &SafetyValidator,
     whitelist: &WhitelistState,
-    hal: &dyn SystemHal,
+    compiled_excludes: &[String],
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    cancel: Option<&AtomicBool>,
 ) -> (u64, u64, Vec<PathBuf>, bool) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return (0, 0, Vec::new(), false);
@@ -1518,6 +1727,7 @@ fn collect_path_files_safely(
         return (0, 0, Vec::new(), true);
     }
     if meta.is_file() {
+        add_progress_files(progress, 1);
         let p_str = path.to_string_lossy();
         if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
             return (0, 0, Vec::new(), true);
@@ -1538,9 +1748,38 @@ fn collect_path_files_safely(
     let mut min_matched_idle = u64::MAX;
     let mut files = Vec::new();
     let mut skipped_any = false;
-    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
+    let mut seen_entries: u64 = 0;
+    let mut pending_progress_files: u64 = 0;
+
+    let walker = WalkDir::new(path)
+        .follow_links(false)
+        .max_depth(MAX_FALLBACK_TREE_DEPTH)
+        .process_read_dir(|_depth, _parent, _state, children| {
+            for dir_entry in children.iter_mut().flatten() {
+                // Never descend into symlinks or NTFS directory junctions/reparse points.
+                if dir_entry.file_type.is_symlink() {
+                    dir_entry.read_children_path = None;
+                }
+            }
+        });
+
+    for entry in walker.into_iter().flatten() {
         if entry.path() == path {
             continue;
+        }
+        seen_entries += 1;
+        pending_progress_files += 1;
+        if (seen_entries & 0xFF) == 0 && is_cancelled(cancel) {
+            skipped_any = true;
+            break;
+        }
+        if pending_progress_files >= 512 {
+            add_progress_files(progress, pending_progress_files);
+            pending_progress_files = 0;
+        }
+        if files.len() >= MAX_SCAN_FILES_PER_TARGET {
+            skipped_any = true;
+            break;
         }
         let ft = entry.file_type();
         if ft.is_symlink() {
@@ -1551,22 +1790,30 @@ fn collect_path_files_safely(
             continue;
         }
         let p = entry.path();
-        let p_str = p.to_string_lossy();
-        if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
-            skipped_any = true;
-            continue;
+        if !exclude_globs.is_empty() {
+            let p_str = p.to_string_lossy();
+            if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
+                skipped_any = true;
+                continue;
+            }
         }
-        if validator.validate_cleanup_path(&p, whitelist, hal).is_err() {
+        if validator
+            .validate_child_for_scan(&p, whitelist, compiled_excludes)
+            .is_err()
+        {
             skipped_any = true;
             continue;
         }
         if let Ok(m) = entry.metadata() {
-            let file_idle = m
-                .modified()
-                .ok()
-                .and_then(|mt| now.duration_since(mt).ok())
-                .map(|d| d.as_secs() / 86400)
-                .unwrap_or(0);
+            let file_idle = if min_idle_days > 0 {
+                m.modified()
+                    .ok()
+                    .and_then(|mt| now.duration_since(mt).ok())
+                    .map(|d| d.as_secs() / 86400)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
             if file_idle < min_idle_days {
                 skipped_any = true;
                 continue;
@@ -1578,6 +1825,8 @@ fn collect_path_files_safely(
             skipped_any = true;
         }
     }
+    add_progress_files(progress, pending_progress_files);
+
     let idle = if min_matched_idle == u64::MAX {
         0
     } else {
@@ -1595,21 +1844,46 @@ fn collect_winapp2_matches(
     now: SystemTime,
     validator: &SafetyValidator,
     whitelist: &WhitelistState,
-    hal: &dyn SystemHal,
+    compiled_excludes: &[String],
+    progress: Option<&Arc<Mutex<ScanProgress>>>,
+    cancel: Option<&AtomicBool>,
 ) -> (u64, u64, Vec<PathBuf>, bool) {
     let max_depth = if recurse { MAX_FALLBACK_TREE_DEPTH } else { 1 };
     let mut total = 0u64;
     let mut latest = SystemTime::UNIX_EPOCH;
     let mut matched = Vec::new();
     let mut skipped_any = false;
-    for entry in WalkDir::new(base_dir)
+    let mut seen_entries: u64 = 0;
+    let mut pending_progress_files: u64 = 0;
+
+    let walker = WalkDir::new(base_dir)
         .follow_links(false)
         .max_depth(max_depth)
-        .into_iter()
-        .flatten()
-    {
+        .process_read_dir(|_depth, _parent, _state, children| {
+            for dir_entry in children.iter_mut().flatten() {
+                if dir_entry.file_type.is_symlink() {
+                    dir_entry.read_children_path = None;
+                }
+            }
+        });
+
+    for entry in walker.into_iter().flatten() {
         if entry.path() == base_dir {
             continue;
+        }
+        seen_entries += 1;
+        pending_progress_files += 1;
+        if (seen_entries & 0xFF) == 0 && is_cancelled(cancel) {
+            skipped_any = true;
+            break;
+        }
+        if pending_progress_files >= 512 {
+            add_progress_files(progress, pending_progress_files);
+            pending_progress_files = 0;
+        }
+        if matched.len() >= MAX_SCAN_FILES_PER_TARGET {
+            skipped_any = true;
+            break;
         }
         let ft = entry.file_type();
         if ft.is_symlink() {
@@ -1628,12 +1902,17 @@ fn collect_winapp2_matches(
             continue;
         }
         let p = entry.path();
-        let p_str = p.to_string_lossy();
-        if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
-            skipped_any = true;
-            continue;
+        if !exclude_globs.is_empty() {
+            let p_str = p.to_string_lossy();
+            if exclude_globs.iter().any(|g| glob_match_ci(g, &p_str)) {
+                skipped_any = true;
+                continue;
+            }
         }
-        if validator.validate_cleanup_path(&p, whitelist, hal).is_err() {
+        if validator
+            .validate_child_for_scan(&p, whitelist, compiled_excludes)
+            .is_err()
+        {
             skipped_any = true;
             continue;
         }
@@ -1647,6 +1926,8 @@ fn collect_winapp2_matches(
             matched.push(p);
         }
     }
+    add_progress_files(progress, pending_progress_files);
+
     let idle = if latest == SystemTime::UNIX_EPOCH {
         0
     } else {

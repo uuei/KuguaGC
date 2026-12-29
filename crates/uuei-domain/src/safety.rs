@@ -370,11 +370,43 @@ impl SafetyValidator {
         Ok(normalize_path_for_policy(trimmed))
     }
 
+    /// Pre-normalizes user-configured `excluded_paths` once per scan so evaluating
+    /// 100k+ candidate files never re-expands environment templates per entry.
+    pub fn compile_excluded_paths(&self, whitelist: &WhitelistState) -> Vec<String> {
+        whitelist
+            .config()
+            .whitelist
+            .excluded_paths
+            .iter()
+            .filter_map(|excl| {
+                let expanded = expand_env_template(excl, &self.env_map)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| excl.clone());
+                let norm = normalize_path_for_policy(&expanded).replace('\\', "/");
+                if norm.is_empty() {
+                    None
+                } else {
+                    Some(norm)
+                }
+            })
+            .collect()
+    }
+
     fn validate_normalized_cleanup_policy(
         &self,
         norm_win: &str,
         raw_display: &str,
         whitelist: &WhitelistState,
+    ) -> Result<(), SafetyViolation> {
+        let compiled = self.compile_excluded_paths(whitelist);
+        self.validate_normalized_cleanup_policy_with_excludes(norm_win, raw_display, &compiled)
+    }
+
+    fn validate_normalized_cleanup_policy_with_excludes(
+        &self,
+        norm_win: &str,
+        raw_display: &str,
+        compiled_excludes: &[String],
     ) -> Result<(), SafetyViolation> {
         let norm_slash = norm_win.replace('\\', "/");
 
@@ -416,22 +448,37 @@ impl SafetyValidator {
         }
 
         // Bidirectional user-exclusion check (neither delete an excluded path NOR its parent!)
-        let cfg = whitelist.config();
-        for excl in &cfg.whitelist.excluded_paths {
-            let expanded = expand_env_template(excl, &self.env_map)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|| excl.clone());
-            let excl_norm = normalize_path_for_policy(&expanded).replace('\\', "/");
+        for excl_norm in compiled_excludes {
             if !excl_norm.is_empty()
-                && (is_same_or_descendant(&norm_slash, &excl_norm)
-                    || is_same_or_descendant(&excl_norm, &norm_slash)
-                    || glob_match_ci(&excl_norm, &norm_slash))
+                && (is_same_or_descendant(&norm_slash, excl_norm)
+                    || is_same_or_descendant(excl_norm, &norm_slash)
+                    || glob_match_ci(excl_norm, &norm_slash))
             {
                 return Err(SafetyViolation::ExcludedPath(raw_display.to_string()));
             }
         }
 
         Ok(())
+    }
+
+    /// Fast in-memory policy check for child files/subdirs discovered under a root directory
+    /// that has ALREADY passed full OS `validate_cleanup_path` (ancestor reparse check +
+    /// canonical final path resolution + protected marker check).
+    /// Eliminates per-file `CreateFileW` / `GetFinalPathNameByHandleW` syscall storms during
+    /// read-only scanning, while `validate_plan` still enforces full OS canonicalization
+    /// and handle-pinned reparse verification before ANY real deletion.
+    pub fn validate_child_for_scan(
+        &self,
+        path: &Path,
+        whitelist: &WhitelistState,
+        compiled_excludes: &[String],
+    ) -> Result<(), SafetyViolation> {
+        if let Some(reason) = whitelist.failure_reason() {
+            return Err(SafetyViolation::FailClosedMode(reason.to_string()));
+        }
+        let norm_win = Self::validate_path_syntax(path)?;
+        let raw = path.to_string_lossy();
+        self.validate_normalized_cleanup_policy_with_excludes(&norm_win, &raw, compiled_excludes)
     }
 
     /// Validates a cleanup path against all Five Safety Laws:
@@ -452,25 +499,13 @@ impl SafetyValidator {
         let raw = path.to_string_lossy();
         self.validate_normalized_cleanup_policy(&norm_win, &raw, whitelist)?;
 
-        // Immutable ancestor + leaf Reparse Point / Symlink check (cannot be turned off by config!)
-        for anc in path.ancestors() {
-            let anc_str = anc.to_string_lossy();
-            let anc_norm = normalize_path_for_policy(&anc_str);
-            if anc_str.is_empty() || is_root_path(&anc_norm) {
-                break;
-            }
-            match hal.is_reparse_or_symlink(anc) {
-                Ok(true) => {
-                    return Err(SafetyViolation::ReparsePointBlocked(
-                        anc.to_string_lossy().into_owned(),
-                    ));
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    return Err(SafetyViolation::ReparsePointBlocked(
-                        anc.to_string_lossy().into_owned(),
-                    ));
-                }
+        // Immutable ancestor + leaf Reparse Point / Symlink check (cannot be turned off by config!).
+        // Both `WindowsSystemHal` and `MockSystemHal` inspect `path` and every existing ancestor
+        // up to the volume root in a single O(depth) pass.
+        match hal.is_reparse_or_symlink(path) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => {
+                return Err(SafetyViolation::ReparsePointBlocked(raw.into_owned()));
             }
         }
 

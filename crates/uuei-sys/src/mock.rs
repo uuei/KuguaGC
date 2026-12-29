@@ -436,15 +436,31 @@ impl SystemHal for MockSystemHal {
 
     fn is_reparse_or_symlink(&self, path: &Path) -> anyhow::Result<bool> {
         let guard = self.state.lock().expect("mock mutex poisoned");
-        if guard.forced_reparse_paths.contains(path) {
-            return Ok(true);
+        for anc in path.ancestors() {
+            let s = anc.to_string_lossy();
+            let norm = uuei_domain::safety::normalize_path_for_policy(&s);
+            if s.is_empty() || uuei_domain::safety::is_root_path(&norm) {
+                break;
+            }
+            if guard.forced_reparse_paths.contains(anc) {
+                return Ok(true);
+            }
         }
         drop(guard);
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => Ok(meta.file_type().is_symlink()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
+        for anc in path.ancestors() {
+            let s = anc.to_string_lossy();
+            let norm = uuei_domain::safety::normalize_path_for_policy(&s);
+            if s.is_empty() || uuei_domain::safety::is_root_path(&norm) {
+                break;
+            }
+            match std::fs::symlink_metadata(anc) {
+                Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
+        Ok(false)
     }
 
     fn canonicalize_final_path(&self, path: &Path) -> anyhow::Result<Option<PathBuf>> {
