@@ -9,7 +9,7 @@
   !define TARGET_DIR "..\..\target\x86_64-pc-windows-msvc\release"
 !endif
 !ifndef VERSION
-  !define VERSION "2.2.1"
+  !define VERSION "2.2.2"
 !endif
 
 Name "KuguaGC by uuei"
@@ -28,6 +28,8 @@ Unicode True
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchKuguaGCUser"
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -41,6 +43,7 @@ Unicode True
   IfFileExists "$INSTDIR\kugua-gc.exe" 0 +2
     nsExec::ExecToLog '"$INSTDIR\kugua-gc.exe" proc eco restore-all'
   nsExec::ExecToLog 'taskkill /F /IM KuguaGC.exe'
+  Sleep 300
   nsExec::ExecToLog 'sc stop KuguaGCService'
   StrCpy $0 0
   ${DoWhile} $0 < 20
@@ -64,6 +67,10 @@ Unicode True
 Function .onInit
   SetRegView 64
   SetShellVarContext all
+FunctionEnd
+
+Function LaunchKuguaGCUser
+  Exec 'explorer.exe "$INSTDIR\KuguaGC.exe"'
 FunctionEnd
 
 Function .onInstSuccess
@@ -146,6 +153,7 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE-APACHE"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir /r "$INSTDIR\assets"
+  RMDir /r "$INSTDIR\KuguaGC.exe.WebView2"
   RMDir "$INSTDIR"
 
   Delete "$SMPROGRAMS\KuguaGC\KuguaGC.lnk"

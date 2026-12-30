@@ -513,6 +513,39 @@ impl AppPaths {
     pub fn ui_prefs_file(&self) -> PathBuf {
         self.data_dir.join("ui-prefs.json")
     }
+
+    /// Always-writable per-user WebView2 user data directory (`%LOCALAPPDATA%\KuguaGC\WebView2` or
+    /// `WebView2-Admin` when elevated). Prevents WebView2 from attempting to write inside read-only
+    /// `C:\Program Files\KuguaGC\` (`E_ACCESSDENIED`) and prevents integrity-level collisions
+    /// (`ERROR_INVALID_STATE`) when mixing elevated and standard instances.
+    pub fn webview_data_dir(is_elevated: bool) -> PathBuf {
+        let leaf = if is_elevated {
+            "WebView2-Admin"
+        } else {
+            "WebView2"
+        };
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        {
+            return PathBuf::from(local).join("KuguaGC").join(leaf);
+        }
+        std::env::temp_dir().join("KuguaGC").join(leaf)
+    }
+
+    /// Always-writable per-user startup crash log file (`%LOCALAPPDATA%\KuguaGC\startup-crash.log`,
+    /// falling back to `%TEMP%\KuguaGC-crash.log`).
+    pub fn crash_log_file() -> PathBuf {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .or_else(|| std::env::var_os("XDG_STATE_HOME"))
+        {
+            return PathBuf::from(local)
+                .join("KuguaGC")
+                .join("startup-crash.log");
+        }
+        std::env::temp_dir().join("KuguaGC-crash.log")
+    }
 }
 
 impl KuguaGcConfig {
@@ -689,5 +722,29 @@ mod ui_prefs_tests {
         assert_eq!(merged.language, Language::EnUs);
         assert!(merged.auto_install_updates);
         assert!(!merged.differs_in_privileged_policy(&base));
+    }
+
+    #[test]
+    fn webview_data_dir_separates_standard_and_elevated_sessions() {
+        let normal = AppPaths::webview_data_dir(false);
+        let admin = AppPaths::webview_data_dir(true);
+        assert_ne!(normal, admin);
+        assert_eq!(
+            normal.file_name().and_then(|s| s.to_str()),
+            Some("WebView2")
+        );
+        assert_eq!(
+            admin.file_name().and_then(|s| s.to_str()),
+            Some("WebView2-Admin")
+        );
+        let crash_log = AppPaths::crash_log_file();
+        assert!(
+            crash_log
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("crash.log")),
+            "unexpected crash log path: {}",
+            crash_log.display()
+        );
     }
 }

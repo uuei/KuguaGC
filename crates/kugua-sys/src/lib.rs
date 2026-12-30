@@ -306,3 +306,15 @@ pub fn apply_win11_frameless_dwm(hwnd_raw: isize, dark_mode: bool) {
         let _ = (hwnd_raw, dark_mode);
     }
 }
+
+/// Displays a native OS error dialog (Win32 `MessageBoxW` on Windows, stderr elsewhere).
+pub fn show_native_error_dialog(title: &str, message: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        win::handles::show_native_error_dialog(title, message);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        eprintln!("[{title}] {message}");
+    }
+}

@@ -275,7 +275,12 @@ impl GuiController {
             .spawn(move || {
                 let (lock, cvar) = &*wake_clone;
                 while !stop_clone.load(Ordering::Relaxed) {
-                    bg_backend.background_tick();
+                    let tick_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        bg_backend.background_tick();
+                    }));
+                    if tick_res.is_err() {
+                        tracing::error!("Recovered from panic in kugua-gui-bg-tick");
+                    }
                     if stop_clone.load(Ordering::Relaxed) {
                         break;
                     }
@@ -304,7 +309,12 @@ impl GuiController {
         });
 
         if initial_cfg.check_updates_on_startup {
-            ctrl.spawn_update_check(initial_cfg.auto_install_updates);
+            // Defer background update check briefly so window creation and WebView2 boot
+            // complete first without contending with network/proxy probing.
+            ctrl.spawn_update_check_with_delay(
+                initial_cfg.auto_install_updates,
+                Duration::from_secs(2),
+            );
         }
 
         ctrl
@@ -980,47 +990,77 @@ impl GuiController {
     }
 
     pub fn spawn_update_check(self: &Arc<Self>, auto_install_if_newer: bool) {
+        self.spawn_update_check_with_delay(auto_install_if_newer, Duration::ZERO);
+    }
+
+    pub fn spawn_update_check_with_delay(
+        self: &Arc<Self>,
+        auto_install_if_newer: bool,
+        initial_delay: Duration,
+    ) {
         if self.update_busy.load(Ordering::Relaxed) {
             return;
         }
-        self.set_update_state(json!({ "state": "checking" }));
+        if initial_delay.is_zero() {
+            self.set_update_state(json!({ "state": "checking" }));
+        }
 
         let ctrl = Arc::clone(self);
         let current_ver = env!("CARGO_PKG_VERSION").to_string();
         let prefer_portable = self.is_portable_runtime();
         let _ = std::thread::Builder::new()
             .name("kugua-update-check".to_string())
-            .spawn(
-                move || match kugua_sys::check_github_latest_release(&current_ver) {
-                    Ok(info) if info.is_newer => {
-                        let selected = info.select_asset(prefer_portable);
-                        let dto = ReleaseInfoDto::from_release(&info, selected.as_ref());
-                        let can_auto = dto.can_auto_install;
-                        if let Ok(mut slot) = ctrl.latest_release.lock() {
-                            *slot = Some((info, selected));
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    if !initial_delay.is_zero() {
+                        let (lock, cvar) = &*ctrl.bg_wake;
+                        if let Ok(guard) = lock.lock() {
+                            if !*guard && !ctrl.bg_stop.load(Ordering::Relaxed) {
+                                let _ = cvar.wait_timeout(guard, initial_delay);
+                            }
                         }
-                        ctrl.set_update_state(json!({
-                            "state": "available",
-                            "release": dto,
-                        }));
-                        if auto_install_if_newer && can_auto {
-                            let _ = ctrl.spawn_download_and_install_update();
+                        if ctrl.bg_stop.load(Ordering::Relaxed)
+                            || ctrl.update_busy.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        ctrl.set_update_state(json!({ "state": "checking" }));
+                    }
+
+                    match kugua_sys::check_github_latest_release(&current_ver) {
+                        Ok(info) if info.is_newer => {
+                            let selected = info.select_asset(prefer_portable);
+                            let dto = ReleaseInfoDto::from_release(&info, selected.as_ref());
+                            let can_auto = dto.can_auto_install;
+                            if let Ok(mut slot) = ctrl.latest_release.lock() {
+                                *slot = Some((info, selected));
+                            }
+                            ctrl.set_update_state(json!({
+                                "state": "available",
+                                "release": dto,
+                            }));
+                            if auto_install_if_newer && can_auto {
+                                let _ = ctrl.spawn_download_and_install_update();
+                            }
+                        }
+                        Ok(_) => {
+                            ctrl.set_update_state(json!({
+                                "state": "up_to_date",
+                                "current_version": current_ver,
+                            }));
+                        }
+                        Err(e) => {
+                            ctrl.set_update_state(json!({
+                                "state": "error",
+                                "message": e.to_string(),
+                            }));
                         }
                     }
-                    Ok(_) => {
-                        ctrl.set_update_state(json!({
-                            "state": "up_to_date",
-                            "current_version": current_ver,
-                        }));
-                    }
-                    Err(e) => {
-                        ctrl.set_update_state(json!({
-                            "state": "error",
-                            "message": e.to_string(),
-                        }));
-                    }
-                },
-            );
+                }));
+                if res.is_err() {
+                    tracing::error!("Recovered from panic in kugua-update-check");
+                }
+            });
     }
 
     pub fn spawn_download_and_install_update(self: &Arc<Self>) -> Result<(), String> {

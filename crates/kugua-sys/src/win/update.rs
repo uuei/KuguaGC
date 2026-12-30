@@ -17,23 +17,27 @@ use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::GlobalFree;
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpGetIEProxyConfigForCurrentUser, WinHttpOpen,
-    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
-    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
-    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
     WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+};
+use windows_sys::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const INTERNET_SETTINGS_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
 struct OwnedWinHttp(*mut core::ffi::c_void);
 
@@ -62,56 +66,92 @@ impl Drop for OwnedWinHttp {
     }
 }
 
-/// Reads a NUL-terminated UTF-16 string pointer returned by WinHTTP and returns it as `Option<String>`.
-///
-/// # Safety
-/// `ptr` must be null or a valid NUL-terminated UTF-16 pointer allocated by Windows.
-unsafe fn read_pwstr_opt(ptr: *const u16) -> Option<String> {
-    if ptr.is_null() {
+fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w = to_wide_null_checked(subkey).ok()?;
+    let name_w = to_wide_null_checked(value_name).ok()?;
+    let mut val: u32 = 0;
+    let mut size: u32 = core::mem::size_of::<u32>() as u32;
+    // SAFETY: Stack u32 matches RRF_RT_REG_DWORD and `size` is 4 bytes.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&mut val as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    if rc == ERROR_SUCCESS {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = to_wide_null_checked(subkey).ok()?;
+    let name_w = to_wide_null_checked(value_name).ok()?;
+    let mut byte_len: u32 = 0;
+    // SAFETY: Queries required byte size with null data pointer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut byte_len,
+        )
+    };
+    if rc != ERROR_SUCCESS || byte_len == 0 || byte_len > 8192 {
         return None;
     }
-    let mut len = 0usize;
-    while len < 4096 && *ptr.add(len) != 0 {
-        len += 1;
-    }
-    if len == 0 {
+    let mut buf = vec![0u16; (byte_len as usize).div_ceil(2) + 1];
+    let mut out_bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is Rust-owned writable UTF-16 memory of `out_bytes` bytes.
+    let rc2 = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut out_bytes,
+        )
+    };
+    if rc2 != ERROR_SUCCESS {
         return None;
     }
-    let slice = core::slice::from_raw_parts(ptr, len);
-    Some(String::from_utf16_lossy(slice))
+    let u16_count = ((out_bytes as usize) / 2).min(buf.len());
+    let slice = &buf[..u16_count];
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(slice, |i| &slice[..i]);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(String::from_utf16_lossy(trimmed))
+    }
 }
 
 /// Resolves an explicit Windows system proxy (e.g. FlClash / Clash / v2rayN `127.0.0.1:7890`)
-/// from Windows Internet Settings (`WinHttpGetIEProxyConfigForCurrentUser`) or `HTTPS_PROXY`/`HTTP_PROXY`.
+/// safely from `HKCU\...\Internet Settings` (zero `GlobalFree`/foreign-heap ownership) or
+/// `HTTPS_PROXY`/`HTTP_PROXY` environment variables.
 fn resolve_named_system_proxy() -> Option<(String, Option<String>)> {
-    let mut ie_cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { core::mem::zeroed() };
-    // SAFETY: `ie_cfg` is a valid zero-initialized output struct; allocated LPWSTRs are freed below.
-    let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut ie_cfg) };
-    let mut result = None;
-    if ok != 0 {
-        let proxy_raw = unsafe { read_pwstr_opt(ie_cfg.lpszProxy) };
-        let bypass_raw = unsafe { read_pwstr_opt(ie_cfg.lpszProxyBypass) };
-        if let Some(norm) = proxy_raw.as_deref().and_then(normalize_winhttp_proxy) {
-            let bypass = bypass_raw
-                .map(|b| b.trim().to_string())
-                .filter(|b| !b.is_empty());
-            result = Some((norm, bypass));
-        }
-        // SAFETY: Any non-null strings returned by WinHttpGetIEProxyConfigForCurrentUser must be GlobalFree'd.
-        unsafe {
-            if !ie_cfg.lpszAutoConfigUrl.is_null() {
-                GlobalFree(ie_cfg.lpszAutoConfigUrl.cast());
-            }
-            if !ie_cfg.lpszProxy.is_null() {
-                GlobalFree(ie_cfg.lpszProxy.cast());
-            }
-            if !ie_cfg.lpszProxyBypass.is_null() {
-                GlobalFree(ie_cfg.lpszProxyBypass.cast());
+    if read_hkcu_dword(INTERNET_SETTINGS_SUBKEY, "ProxyEnable") == Some(1) {
+        if let Some(proxy_raw) = read_hkcu_string(INTERNET_SETTINGS_SUBKEY, "ProxyServer") {
+            if let Some(norm) = normalize_winhttp_proxy(&proxy_raw) {
+                let bypass = read_hkcu_string(INTERNET_SETTINGS_SUBKEY, "ProxyOverride")
+                    .map(|b| b.trim().to_string())
+                    .filter(|b| !b.is_empty());
+                return Some((norm, bypass));
             }
         }
-    }
-    if result.is_some() {
-        return result;
     }
 
     for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {

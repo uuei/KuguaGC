@@ -516,3 +516,25 @@ pub fn apply_win11_frameless_dwm(hwnd_raw: isize, dark_mode: bool) {
         );
     }
 }
+
+/// Displays a native Win32 error MessageBox so fatal startup issues are NEVER hidden silently
+/// under `#![windows_subsystem = "windows"]`.
+pub fn show_native_error_dialog(title: &str, message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_TOPMOST,
+    };
+
+    let clean_title = title.replace('\0', " ");
+    let clean_msg = message.replace('\0', " ");
+    let title_w = to_wide_null(&clean_title);
+    let msg_w = to_wide_null(&clean_msg);
+    // SAFETY: Both pointers are NUL-terminated UTF-16 buffers alive across MessageBoxW.
+    unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            msg_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
