@@ -264,7 +264,25 @@ pub fn download_update_file(
     }
 }
 
-/// Applies a SHA-256 verified KuguaGC update automatically (NSIS `/S /LAUNCH` or Portable hot-swap).
+/// Detects whether in-app auto-update should use Portable ZIP in-place swap (portable or
+/// standalone exe) or NSIS Setup EXE (installed in default or custom directory).
+pub fn detect_prefer_portable_update(config_portable_mode: bool) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win::update::detect_prefer_portable_update(config_portable_mode)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let has_marker = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(".portable").exists()))
+            .unwrap_or(false);
+        has_marker || config_portable_mode
+    }
+}
+
+/// Applies a SHA-256 verified KuguaGC update automatically (NSIS `/S /LAUNCH /D=<orig_dir>`
+/// uninstall-then-reinstall or Unicode-safe Portable hot-swap).
 pub fn apply_verified_update(
     package_path: &std::path::Path,
     kind: kugua_domain::update::UpdatePackageKind,

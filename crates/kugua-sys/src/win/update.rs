@@ -5,14 +5,16 @@
 
 use crate::win::handles::{last_win32_error, to_wide_null_checked};
 use kugua_domain::update::{
+    build_nsis_silent_upgrade_args, build_portable_swap_ps1, detect_prefer_portable,
     extract_portable_zip_safely, extract_tag_from_release_location, is_safe_github_release_url,
-    normalize_winhttp_proxy, parse_allowlisted_https_url, UpdatePackageKind,
-    GITHUB_RELEASES_API_HOST, GITHUB_RELEASES_API_PATH, GITHUB_RELEASES_WEB_LATEST_URL,
+    normalize_winhttp_proxy, parse_allowlisted_https_url, sanitize_nsis_install_dir,
+    UpdatePackageKind, GITHUB_RELEASES_API_HOST, GITHUB_RELEASES_API_PATH,
+    GITHUB_RELEASES_WEB_LATEST_URL,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +31,8 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::System::Registry::{
-    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -38,6 +41,9 @@ const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const INTERNET_SETTINGS_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const KUGUA_INSTALL_REG_SUBKEY: &str = r"Software\uuei\KuguaGC";
+const KUGUA_UNINSTALL_REG_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Uninstall\KuguaGC";
 
 struct OwnedWinHttp(*mut core::ffi::c_void);
 
@@ -90,14 +96,14 @@ fn read_hkcu_dword(subkey: &str, value_name: &str) -> Option<u32> {
     }
 }
 
-fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
     let subkey_w = to_wide_null_checked(subkey).ok()?;
     let name_w = to_wide_null_checked(value_name).ok()?;
     let mut byte_len: u32 = 0;
     // SAFETY: Queries required byte size with null data pointer.
     let rc = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             subkey_w.as_ptr(),
             name_w.as_ptr(),
             RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
@@ -114,7 +120,7 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
     // SAFETY: `buf` is Rust-owned writable UTF-16 memory of `out_bytes` bytes.
     let rc2 = unsafe {
         RegGetValueW(
-            HKEY_CURRENT_USER,
+            root,
             subkey_w.as_ptr(),
             name_w.as_ptr(),
             RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
@@ -137,6 +143,46 @@ fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
     } else {
         Some(String::from_utf16_lossy(trimmed))
     }
+}
+
+fn read_hkcu_string(subkey: &str, value_name: &str) -> Option<String> {
+    read_reg_string(HKEY_CURRENT_USER, subkey, value_name)
+}
+
+fn read_hklm_string(subkey: &str, value_name: &str) -> Option<String> {
+    read_reg_string(HKEY_LOCAL_MACHINE, subkey, value_name)
+}
+
+/// Reads the saved native 64-bit installation directory written by NSIS or WiX MSI.
+fn read_registered_install_dir() -> Option<PathBuf> {
+    read_hklm_string(KUGUA_INSTALL_REG_SUBKEY, "InstallDir")
+        .or_else(|| read_hklm_string(KUGUA_UNINSTALL_REG_SUBKEY, "InstallLocation"))
+        .map(|s| PathBuf::from(s.trim().trim_matches('"')))
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Detects whether this running `KuguaGC.exe` should auto-update via Portable ZIP in-place swap
+/// (portable distribution or standalone copied exe) or via NSIS Setup EXE (installed copy, default
+/// or custom directory).
+pub fn detect_prefer_portable_update(config_portable_mode: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return config_portable_mode;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return config_portable_mode;
+    };
+    let has_portable_marker = exe_dir.join(".portable").exists();
+    let has_uninstaller = exe_dir.join("Uninstall.exe").exists();
+    let registered_install_dir = read_registered_install_dir();
+    let program_files_dir = std::env::var_os("ProgramFiles").map(PathBuf::from);
+    detect_prefer_portable(
+        exe_dir,
+        config_portable_mode,
+        has_portable_marker,
+        has_uninstaller,
+        registered_install_dir.as_deref(),
+        program_files_dir.as_deref(),
+    )
 }
 
 /// Resolves an explicit Windows system proxy (e.g. FlClash / Clash / v2rayN `127.0.0.1:7890`)
@@ -689,11 +735,14 @@ pub fn download_allowlisted_https_to_file(
 }
 
 /// Applies a SHA-256 verified KuguaGC update automatically:
-/// - `InstallerExe`: elevates once via UAC and runs `KuguaGC-*-x64-setup.exe /S /LAUNCH`,
-///   silently upgrading binaries + `KuguaGCService` and automatically relaunching `KuguaGC.exe`.
+/// - `InstallerExe`: resolves the current installation directory (default or custom), elevates
+///   once via UAC, and runs `KuguaGC-*-x64-setup.exe /S /LAUNCH /D=<orig_dir>`, which cleanly
+///   uninstalls any previous NSIS/MSI version (preserving user configs & caches), installs the new
+///   version into the exact original directory, and relaunches `KuguaGC.exe`.
 /// - `PortableZip`: safely extracts into a staging folder (Zip-Slip proof), spawns a hidden
-///   post-exit swap script that waits for the current PID to exit, updates binaries + rules
-///   (preserving `.portable`, `kugua-gc.toml`, and `operations.jsonl`), and restarts `KuguaGC.exe`.
+///   UTF-8 PowerShell post-exit swap script (Unicode/Chinese/space path safe) that waits for the
+///   current PID to exit, removes old binaries/rules while preserving user configs/caches and
+///   whether `.portable` existed originally, restarts `KuguaGC.exe`, and cleans up staging.
 pub fn apply_verified_update(package_path: &Path, kind: UpdatePackageKind) -> anyhow::Result<()> {
     match kind {
         UpdatePackageKind::InstallerExe => {
@@ -704,9 +753,19 @@ pub fn apply_verified_update(package_path: &Path, kind: UpdatePackageKind) -> an
             if !ext.eq_ignore_ascii_case("exe") {
                 anyhow::bail!("Refusing non-executable installer path");
             }
+            let temp_dir = std::env::temp_dir();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let reg_dir = read_registered_install_dir();
+            let target_dir = exe_dir
+                .filter(|d| sanitize_nsis_install_dir(d, Some(&temp_dir)).is_some())
+                .or(reg_dir);
+            let args = build_nsis_silent_upgrade_args(target_dir.as_deref(), Some(&temp_dir));
+
             let verb = to_wide_null_checked("runas")?;
             let target = to_wide_null_checked(&package_path.to_string_lossy())?;
-            let params = to_wide_null_checked("/S /LAUNCH")?;
+            let params = to_wide_null_checked(&args)?;
             // SAFETY: NUL-terminated UTF-16 strings; runs SHA-256 verified official NSIS installer.
             let rc = unsafe {
                 ShellExecuteW(
@@ -751,29 +810,32 @@ pub fn apply_verified_update(package_path: &Path, kind: UpdatePackageKind) -> an
             };
 
             let pid = std::process::id();
-            let script_path = staging_dir.join("apply-portable-update.cmd");
-            let src_s = payload_root.to_string_lossy().replace('"', "");
-            let dst_s = install_dir.to_string_lossy().replace('"', "");
-            let stage_s = staging_dir.to_string_lossy().replace('"', "");
-
-            let script = format!(
-                "@echo off\r\n\
-                 setlocal\r\n\
-                 set \"PID={pid}\"\r\n\
-                 for /L %%i in (1,1,30) do (\r\n\
-                   tasklist /FI \"PID eq %PID%\" 2>NUL | find \"%PID%\" >NUL\r\n\
-                   if errorlevel 1 goto apply\r\n\
-                   ping -n 2 127.0.0.1 >NUL\r\n\
-                 )\r\n\
-                 :apply\r\n\
-                 xcopy /E /Y /Q \"{src_s}\\*\" \"{dst_s}\\\" >NUL 2>&1\r\n\
-                 start \"\" \"{dst_s}\\KuguaGC.exe\"\r\n\
-                 rmdir /S /Q \"{stage_s}\" >NUL 2>&1\r\n"
+            let had_portable_marker = install_dir.join(".portable").exists();
+            let script_path = staging_dir.join("apply-portable-update.ps1");
+            let script_body = build_portable_swap_ps1(
+                pid,
+                &payload_root,
+                install_dir,
+                staging_dir,
+                had_portable_marker,
             );
-            std::fs::write(&script_path, script)?;
+            // Write UTF-8 with BOM so Windows PowerShell 5.1 always decodes Unicode/Chinese paths accurately!
+            let mut bytes = Vec::with_capacity(3 + script_body.len());
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            bytes.extend_from_slice(script_body.as_bytes());
+            std::fs::write(&script_path, bytes)?;
 
-            Command::new("cmd.exe")
-                .args(["/C", &script_path.to_string_lossy()])
+            Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                ])
+                .arg(&script_path)
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()?;
             Ok(())

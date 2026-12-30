@@ -41,14 +41,14 @@ export interface MemoryTrimReport {
 
 export interface ProcessIdentity {
   pid: number;
-  creation_time_100ns: number;
+  creation_time_100ns: string;
   normalized_image_path: string;
 }
 
 export interface ProcessInfo {
   pid: number;
   ppid: number;
-  creation_time_100ns: number;
+  creation_time_100ns: string;
   name: string;
   image_path: string;
   cmdline: string;

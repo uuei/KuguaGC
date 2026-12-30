@@ -1801,3 +1801,68 @@ fn v2_2_4_parallel_treemap_speed_accuracy_and_persistent_cache() {
     assert_eq!(after.tree.size_bytes, expected_bytes - beta_bytes);
     assert_eq!(after.tree.file_count, expected_files - 80);
 }
+
+#[test]
+fn v2_2_5_high_precision_filetime_roundtrip_freeze_and_trim() {
+    // Real 2026 Windows 57-bit FILETIME (> JavaScript Number.MAX_SAFE_INTEGER = 9_007_199_254_740_991)
+    let filetime_2026: u64 = 134_114_512_345_678_917;
+    assert!(filetime_2026 > 9_007_199_254_740_991);
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths {
+        data_dir: tmp.path().to_path_buf(),
+        config_file: tmp.path().join("kugua-gc.toml"),
+        audit_log_file: tmp.path().join("audit.jsonl"),
+        is_portable: true,
+    };
+    let hal = Arc::new(MockSystemHal::new(true));
+    let chrome = sample_proc(
+        101_300,
+        1000,
+        filetime_2026,
+        "chrome.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        1300,
+    );
+    hal.insert_process(chrome.clone());
+
+    let runtime = GovernorRuntime::new(hal.clone(), paths, false);
+    let id = chrome.identity();
+    assert_eq!(id.creation_time_100ns, filetime_2026);
+    assert_eq!(id.normalized_image_path, r"c:\tools\chrome.exe");
+
+    let trim_res = runtime.handle_command(IpcCommand::TrimSingleProcess {
+        identity: id.clone(),
+        process_name: "chrome.exe".to_string(),
+    });
+    match trim_res {
+        IpcResult::Execution(rep) => {
+            assert_eq!(rep.succeeded, 1, "trim should succeed: {rep:?}");
+            assert_eq!(rep.blocked, 0);
+            assert!(
+                rep.total_bytes_reclaimed > 0,
+                "trim must reclaim > 0 bytes: {rep:?}"
+            );
+        }
+        other => panic!("expected Execution report, got {other:?}"),
+    }
+
+    let freeze_res = runtime.handle_command(IpcCommand::FreezeProcess {
+        identity: id.clone(),
+        process_name: "chrome.exe".to_string(),
+        trim_after_suspend: true,
+    });
+    assert!(
+        matches!(freeze_res, IpcResult::Ack { .. }),
+        "freeze should succeed with 57-bit FILETIME identity, got {freeze_res:?}"
+    );
+
+    let thaw_res = runtime.handle_command(IpcCommand::ThawProcess {
+        identity: id,
+        process_name: "chrome.exe".to_string(),
+    });
+    assert!(
+        matches!(thaw_res, IpcResult::Ack { .. }),
+        "thaw should succeed with 57-bit FILETIME identity, got {thaw_res:?}"
+    );
+}

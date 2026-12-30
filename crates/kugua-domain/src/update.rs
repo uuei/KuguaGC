@@ -582,6 +582,166 @@ fn sanitize_release_notes(raw: &str, max_chars: usize) -> String {
     out
 }
 
+/// Normalizes a Windows directory path for case-insensitive equality and prefix comparisons.
+pub fn normalize_windows_dir_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"').replace('/', "\\");
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(&trimmed);
+    let no_trail = stripped.trim_end_matches('\\');
+    if no_trail.len() == 2 && no_trail.as_bytes()[1] == b':' {
+        format!("{}\\", no_trail.to_ascii_lowercase())
+    } else {
+        no_trail.to_ascii_lowercase()
+    }
+}
+
+/// Validates and sanitizes an existing install directory for NSIS `/D=<path>` preservation.
+/// Rejects relative paths, UNC paths, quotes, control characters, bare drive roots (`C:\`),
+/// and anything located inside `%TEMP%`.
+pub fn sanitize_nsis_install_dir(dir: &Path, temp_dir: Option<&Path>) -> Option<String> {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    let clean = stripped.replace('/', "\\");
+    let clean = clean.trim_end_matches('\\');
+
+    // Must be an absolute local drive path with at least one subdirectory (e.g. `D:\KuguaGC`),
+    // never a bare drive root (`C:`), UNC (`\\server\share`), or relative path.
+    let bytes = clean.as_bytes();
+    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return None;
+    }
+    if clean.contains('"') || clean.chars().any(char::is_control) {
+        return None;
+    }
+
+    if let Some(tmp) = temp_dir {
+        let tmp_norm = normalize_windows_dir_for_compare(&tmp.to_string_lossy());
+        let dir_norm = normalize_windows_dir_for_compare(clean);
+        if !tmp_norm.is_empty()
+            && (dir_norm == tmp_norm || dir_norm.starts_with(&format!("{tmp_norm}\\")))
+        {
+            return None;
+        }
+    }
+
+    Some(clean.to_string())
+}
+
+/// Builds NSIS silent upgrade arguments preserving the original install directory (default or custom).
+/// Per NSIS CLI specification, `/D=<path>` MUST appear strictly last with NO surrounding quotes
+/// even when the path contains spaces or Unicode characters.
+pub fn build_nsis_silent_upgrade_args(
+    target_install_dir: Option<&Path>,
+    temp_dir: Option<&Path>,
+) -> String {
+    if let Some(clean_dir) = target_install_dir.and_then(|d| sanitize_nsis_install_dir(d, temp_dir))
+    {
+        format!("/S /LAUNCH /D={clean_dir}")
+    } else {
+        "/S /LAUNCH".to_string()
+    }
+}
+
+/// Determines whether in-app auto-update should download the Portable ZIP (in-place directory swap)
+/// or the NSIS Setup EXE (uninstall previous + clean reinstall into original directory):
+/// - Explicit `.portable` marker or `portable_mode = true` -> Portable ZIP
+/// - Uninstaller present next to exe (`Uninstall.exe`) -> Installer EXE
+/// - Current exe directory matches registered 64-bit `InstallDir` (NSIS or MSI) -> Installer EXE
+/// - Current exe directory lives under `%ProgramFiles%` (legacy MSI installs) -> Installer EXE
+/// - Standalone copied `KuguaGC.exe` in any arbitrary folder -> Portable ZIP (in-place update!)
+pub fn detect_prefer_portable(
+    exe_dir: &Path,
+    config_portable_mode: bool,
+    has_portable_marker: bool,
+    has_uninstaller: bool,
+    registered_install_dir: Option<&Path>,
+    program_files_dir: Option<&Path>,
+) -> bool {
+    if has_portable_marker || config_portable_mode {
+        return true;
+    }
+    if has_uninstaller {
+        return false;
+    }
+    let exe_norm = normalize_windows_dir_for_compare(&exe_dir.to_string_lossy());
+    if let Some(reg_dir) = registered_install_dir {
+        let reg_norm = normalize_windows_dir_for_compare(&reg_dir.to_string_lossy());
+        if !reg_norm.is_empty() && exe_norm == reg_norm {
+            return false;
+        }
+    }
+    if let Some(pf_dir) = program_files_dir {
+        let pf_norm = normalize_windows_dir_for_compare(&pf_dir.to_string_lossy());
+        if !pf_norm.is_empty()
+            && (exe_norm == pf_norm || exe_norm.starts_with(&format!("{pf_norm}\\")))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Generates a UTF-8 PowerShell hot-swap script for Portable ZIP / standalone `KuguaGC.exe` updates.
+/// Safely handles Unicode/Chinese paths, spaces, and `&` characters, waits for the old process PID
+/// to exit, removes old app binaries & built-in rules cleanly while preserving user configs/caches,
+/// preserves whether `.portable` existed originally, relaunches the updated exe, and cleans staging.
+pub fn build_portable_swap_ps1(
+    pid: u32,
+    src_dir: &Path,
+    dst_dir: &Path,
+    stage_dir: &Path,
+    preserve_portable_marker: bool,
+) -> String {
+    let src_q = ps_single_quote(&src_dir.to_string_lossy());
+    let dst_q = ps_single_quote(&dst_dir.to_string_lossy());
+    let stage_q = ps_single_quote(&stage_dir.to_string_lossy());
+    let keep_marker = if preserve_portable_marker {
+        "$true"
+    } else {
+        "$false"
+    };
+
+    format!(
+        "$ErrorActionPreference = 'SilentlyContinue'\r\n\
+         $pidToWait = {pid}\r\n\
+         $src = {src_q}\r\n\
+         $dst = {dst_q}\r\n\
+         $stage = {stage_q}\r\n\
+         $keepPortable = {keep_marker}\r\n\
+         for ($i = 0; $i -lt 60; $i++) {{\r\n\
+           if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+           Start-Sleep -Milliseconds 500\r\n\
+         }}\r\n\
+         Start-Sleep -Milliseconds 250\r\n\
+         if (-not $keepPortable) {{\r\n\
+           Remove-Item -LiteralPath (Join-Path $src '.portable') -Force -ErrorAction SilentlyContinue\r\n\
+         }}\r\n\
+         foreach ($oldName in @('KuguaGC.exe', 'KuguaGCService.exe', 'kugua-gc.exe')) {{\r\n\
+           $target = Join-Path $dst $oldName\r\n\
+           if (Test-Path -LiteralPath $target) {{\r\n\
+             Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue\r\n\
+           }}\r\n\
+         }}\r\n\
+         $oldRules = Join-Path $dst 'assets\\rules'\r\n\
+         if (Test-Path -LiteralPath $oldRules) {{\r\n\
+           Remove-Item -LiteralPath $oldRules -Recurse -Force -ErrorAction SilentlyContinue\r\n\
+         }}\r\n\
+         Get-ChildItem -LiteralPath $src -Force | ForEach-Object {{\r\n\
+           Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force\r\n\
+         }}\r\n\
+         $newExe = Join-Path $dst 'KuguaGC.exe'\r\n\
+         if (Test-Path -LiteralPath $newExe) {{\r\n\
+           Start-Process -FilePath $newExe -WorkingDirectory $dst\r\n\
+         }}\r\n\
+         Start-Sleep -Milliseconds 300\r\n\
+         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue\r\n"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,5 +899,96 @@ mod tests {
         let zip = info.select_asset(true).unwrap();
         assert_eq!(zip.asset_name, "KuguaGC-2.2.1-portable-x64.zip");
         assert!(zip.sha256_url.is_some());
+    }
+
+    #[test]
+    fn v2_2_5_install_dir_preservation_and_mode_detection_work() {
+        let tmp = Path::new(r"C:\Users\uuei\AppData\Local\Temp");
+        // Custom path with spaces & Chinese characters: unquoted /D= strictly at end!
+        assert_eq!(
+            build_nsis_silent_upgrade_args(Some(Path::new(r"D:\我的工具\Kugua GC\")), Some(tmp)),
+            r"/S /LAUNCH /D=D:\我的工具\Kugua GC"
+        );
+        // Default Program Files path
+        assert_eq!(
+            build_nsis_silent_upgrade_args(Some(Path::new(r"C:\Program Files\KuguaGC")), Some(tmp)),
+            r"/S /LAUNCH /D=C:\Program Files\KuguaGC"
+        );
+        // Rejects TEMP, UNC, bare root, and embedded quotes
+        assert_eq!(
+            build_nsis_silent_upgrade_args(
+                Some(Path::new(
+                    r"C:\Users\uuei\AppData\Local\Temp\KuguaGC-Update"
+                )),
+                Some(tmp)
+            ),
+            "/S /LAUNCH"
+        );
+        assert_eq!(
+            build_nsis_silent_upgrade_args(Some(Path::new(r"\\server\share\KuguaGC")), Some(tmp)),
+            "/S /LAUNCH"
+        );
+        assert_eq!(
+            build_nsis_silent_upgrade_args(Some(Path::new(r"C:\")), Some(tmp)),
+            "/S /LAUNCH"
+        );
+
+        let pf = Path::new(r"C:\Program Files");
+        // 1. Custom NSIS install (has Uninstall.exe) -> InstallerExe (prefer_portable = false)
+        assert!(!detect_prefer_portable(
+            Path::new(r"D:\Apps\KuguaGC"),
+            false,
+            false,
+            true,
+            None,
+            Some(pf)
+        ));
+        // 2. Custom MSI install (matches registered InstallDir) -> InstallerExe
+        assert!(!detect_prefer_portable(
+            Path::new(r"D:\Apps\KuguaGC"),
+            false,
+            false,
+            false,
+            Some(Path::new(r"d:\apps\kuguagc\")),
+            Some(pf)
+        ));
+        // 3. Legacy MSI in Program Files without InstallDir reg -> InstallerExe
+        assert!(!detect_prefer_portable(
+            Path::new(r"C:\Program Files\KuguaGC"),
+            false,
+            false,
+            false,
+            None,
+            Some(pf)
+        ));
+        // 4. Standalone copied KuguaGC.exe without .portable or Uninstall.exe -> Portable in-place!
+        assert!(detect_prefer_portable(
+            Path::new(r"E:\Desktop\KuguaGC"),
+            false,
+            false,
+            false,
+            Some(Path::new(r"C:\Program Files\KuguaGC")),
+            Some(pf)
+        ));
+        // 5. Explicit .portable marker always wins
+        assert!(detect_prefer_portable(
+            Path::new(r"D:\Apps\KuguaGC"),
+            false,
+            true,
+            true,
+            Some(Path::new(r"D:\Apps\KuguaGC")),
+            Some(pf)
+        ));
+
+        // PowerShell swap script properly escapes single quotes & preserves standalone mode
+        let ps1 = build_portable_swap_ps1(
+            4242,
+            Path::new(r"C:\Temp\stage\extracted"),
+            Path::new(r"D:\Bob's Tools\中文目录 & KuguaGC"),
+            Path::new(r"C:\Temp\stage"),
+            false,
+        );
+        assert!(ps1.contains("D:\\Bob''s Tools\\中文目录 & KuguaGC"));
+        assert!(ps1.contains("$keepPortable = $false"));
     }
 }

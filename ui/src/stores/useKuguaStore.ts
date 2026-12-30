@@ -505,23 +505,44 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
 
   trimSingleProcess: async (proc) => {
     const isZh = get().config?.language !== 'en_us';
+    const trimmedPath = proc.image_path.trim();
+    const normalizedPath = trimmedPath
+      ? trimmedPath.replace(/\//g, '\\').toLowerCase()
+      : proc.name.trim().toLowerCase();
     try {
       const report = await backend.trimSingleProcess(
         {
           pid: proc.pid,
           creation_time_100ns: proc.creation_time_100ns,
-          normalized_image_path: proc.image_path,
+          normalized_image_path: normalizedPath,
         },
         proc.name,
       );
       await get().refreshTelemetry();
       await get().refreshAuditLogs();
-      get().showToast(
-        isZh
-          ? `已定向瘦身 ${proc.name}，回收 ${formatBytes(report.total_bytes_reclaimed)}`
-          : `Trimmed ${proc.name}, reclaimed ${formatBytes(report.total_bytes_reclaimed)}`,
-        'success',
-      );
+      if (report.succeeded === 0 && (report.blocked > 0 || report.failed > 0)) {
+        const reason =
+          report.results.find((r) => !r.success && r.error)?.error ??
+          (isZh ? '进程受系统保护、权限不足或已退出' : 'Process protected, access denied, or exited');
+        get().showToast(
+          isZh ? `无法瘦身 ${proc.name}：${reason}` : `Could not trim ${proc.name}: ${reason}`,
+          'warn',
+        );
+      } else if (report.total_bytes_reclaimed > 0) {
+        get().showToast(
+          isZh
+            ? `已定向瘦身 ${proc.name}，回收 ${formatBytes(report.total_bytes_reclaimed)}`
+            : `Trimmed ${proc.name}, reclaimed ${formatBytes(report.total_bytes_reclaimed)}`,
+          'success',
+        );
+      } else {
+        get().showToast(
+          isZh
+            ? `已对 ${proc.name} 执行工作集瘦身（当前无可换出冗余页）`
+            : `Trimmed ${proc.name} (no extra trimmable pages)`,
+          'info',
+        );
+      }
       return report;
     } catch (err) {
       get().showToast(String(err), 'warn');
@@ -570,12 +591,16 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
 
   freezeProcess: async (proc) => {
     const isZh = get().config?.language !== 'en_us';
+    const trimmedPath = proc.image_path.trim();
+    const normalizedPath = trimmedPath
+      ? trimmedPath.replace(/\//g, '\\').toLowerCase()
+      : proc.name.trim().toLowerCase();
     try {
       await backend.freezeProcess(
         {
           pid: proc.pid,
           creation_time_100ns: proc.creation_time_100ns,
-          normalized_image_path: proc.image_path,
+          normalized_image_path: normalizedPath,
         },
         proc.name,
         true,
@@ -590,12 +615,16 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
 
   thawProcess: async (proc) => {
     const isZh = get().config?.language !== 'en_us';
+    const trimmedPath = proc.image_path.trim();
+    const normalizedPath = trimmedPath
+      ? trimmedPath.replace(/\//g, '\\').toLowerCase()
+      : proc.name.trim().toLowerCase();
     try {
       await backend.thawProcess(
         {
           pid: proc.pid,
           creation_time_100ns: proc.creation_time_100ns,
-          normalized_image_path: proc.image_path,
+          normalized_image_path: normalizedPath,
         },
         proc.name,
       );
@@ -613,12 +642,22 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
       const report = await backend.reapShadowProcesses(findings);
       await get().refreshTelemetry();
       await get().refreshAuditLogs();
-      get().showToast(
-        isZh
-          ? `安全收割完成：终止 ${report.succeeded} 个孤儿进程，释放 ${formatBytes(report.total_bytes_reclaimed)}`
-          : `Reaped ${report.succeeded} shadow processes (${formatBytes(report.total_bytes_reclaimed)})`,
-        'success',
-      );
+      if (report.succeeded === 0 && (report.blocked > 0 || report.failed > 0)) {
+        const reason =
+          report.results.find((r) => !r.success && r.error)?.error ??
+          (isZh ? '目标进程已退出或权限不足' : 'Target process exited or access denied');
+        get().showToast(
+          isZh ? `未能收割孤儿进程：${reason}` : `Could not reap shadow processes: ${reason}`,
+          'warn',
+        );
+      } else {
+        get().showToast(
+          isZh
+            ? `安全收割完成：终止 ${report.succeeded} 个孤儿进程，释放 ${formatBytes(report.total_bytes_reclaimed)}`
+            : `Reaped ${report.succeeded} shadow processes (${formatBytes(report.total_bytes_reclaimed)})`,
+          report.failed > 0 || report.blocked > 0 ? 'warn' : 'success',
+        );
+      }
       return report;
     } catch (err) {
       get().showToast(String(err), 'warn');

@@ -155,10 +155,64 @@ pub struct MemoryTrimReport {
     pub notes: Vec<String>,
 }
 
+/// Serializes 64-bit Windows `FILETIME` (`creation_time_100ns`, ~1.34e17 = 57 bits) as a JSON string
+/// so JavaScript/WebView2 (`Number.MAX_SAFE_INTEGER` = 2^53 - 1) NEVER silently rounds the low bits
+/// and breaks PID-reuse identity checks, while still deserializing both JSON strings and integers.
+pub mod u64_string_or_number {
+    use serde::de::{self, Deserializer, Visitor};
+    use serde::Serializer;
+    use std::fmt;
+
+    pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<u64, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct U64Visitor;
+
+        impl<'de> Visitor<'de> for U64Visitor {
+            type Value = u64;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a u64 integer or base-10 string")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                u64::try_from(v).map_err(|_| E::custom("negative integer for u64"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                v.trim()
+                    .parse::<u64>()
+                    .map_err(|_| E::custom(format!("invalid u64 string `{v}`")))
+            }
+        }
+
+        deserializer.deserialize_any(U64Visitor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcessIdentity {
     pub pid: u32,
     /// Windows FILETIME (100ns intervals since 1601-01-01 UTC) or monotonic creation stamp.
+    #[serde(with = "u64_string_or_number")]
     pub creation_time_100ns: u64,
     /// Normalized lowercase executable path for race-safe verification.
     pub normalized_image_path: String,
@@ -178,6 +232,7 @@ pub enum SignatureStatus {
 pub struct ProcessInfo {
     pub pid: u32,
     pub ppid: u32,
+    #[serde(with = "u64_string_or_number")]
     pub creation_time_100ns: u64,
     pub name: String,
     pub image_path: String,
@@ -250,6 +305,7 @@ pub enum ProcessEvent {
     Started {
         pid: u32,
         ppid: u32,
+        #[serde(with = "u64_string_or_number")]
         creation_time_100ns: u64,
         name: String,
         image_path: String,
@@ -258,6 +314,7 @@ pub enum ProcessEvent {
     },
     Exited {
         pid: u32,
+        #[serde(with = "u64_string_or_number")]
         creation_time_100ns: u64,
         timestamp: DateTime<Utc>,
     },
@@ -573,5 +630,38 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod types_tests {
+    use super::*;
+
+    #[test]
+    fn v2_2_5_filetime_u64_serializes_as_lossless_json_string_and_accepts_numbers() {
+        // Real 2026 Windows 57-bit FILETIME (> JavaScript Number.MAX_SAFE_INTEGER = 2^53 - 1)
+        let filetime_2026: u64 = 134_114_512_345_678_917;
+        assert!(filetime_2026 > 9_007_199_254_740_991);
+
+        let id = ProcessIdentity {
+            pid: 101_300,
+            creation_time_100ns: filetime_2026,
+            normalized_image_path: r"c:\program files\google\chrome\application\chrome.exe"
+                .to_string(),
+        };
+        let val = serde_json::to_value(&id).unwrap();
+        assert_eq!(
+            val["creation_time_100ns"],
+            serde_json::Value::String(filetime_2026.to_string())
+        );
+        let back: ProcessIdentity = serde_json::from_value(val).unwrap();
+        assert_eq!(back, id);
+
+        // Legacy integer JSON remains accepted seamlessly
+        let legacy: ProcessIdentity = serde_json::from_str(
+            r#"{"pid":101300,"creation_time_100ns":12345,"normalized_image_path":"c:\\a.exe"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.creation_time_100ns, 12345);
     }
 }

@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <?ifndef Version ?>
-    <?define Version = "2.2.3" ?>
+    <?define Version = "2.2.5" ?>
   <?endif?>
   <Package Name="KuguaGC"
            Manufacturer="uuei"
@@ -63,6 +63,7 @@
                        Action="set"
                        System="yes" />
           <RegistryValue Root="HKLM" Key="Software\uuei\KuguaGC" Name="AddedToPath" Type="integer" Value="1" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\uuei\KuguaGC" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" />
         </Component>
         <Component Id="TrayAutoStart" Guid="C9D0E1F2-A3B4-4576-B8C9-D0E1F2A3B4C5">
           <RegistryValue Root="HKLM"

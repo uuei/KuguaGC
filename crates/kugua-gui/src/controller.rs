@@ -17,8 +17,8 @@ use kugua_domain::disk::{
     build_cleanup_plan, CachedTreemapSnapshot, ScanControl, ScanProgress, TreemapCacheStore,
 };
 use kugua_domain::types::{
-    CleanupCandidate, ExecutionPlan, MemoryTrimMode, PlanAction, ProcessIdentity, RiskLevel,
-    ScanIntensity, ShadowProcessFinding,
+    normalize_proc_path, CleanupCandidate, ExecutionPlan, MemoryTrimMode, PlanAction,
+    ProcessIdentity, RiskLevel, ScanIntensity, ShadowProcessFinding,
 };
 use kugua_domain::update::{
     parse_sha256_file, verify_file_sha256, ReleaseInfo, SelectedUpdateAsset, UpdatePackageKind,
@@ -331,6 +331,8 @@ impl GuiController {
             treemap_cache: Mutex::new(initial_treemap_cache),
         });
 
+        ctrl.spawn_stale_update_staging_cleanup();
+
         if initial_cfg.check_updates_on_startup {
             // Defer background update check briefly so window creation and WebView2 boot
             // complete first without contending with network/proxy probing.
@@ -341,6 +343,30 @@ impl GuiController {
         }
 
         ctrl
+    }
+
+    fn spawn_stale_update_staging_cleanup(self: &Arc<Self>) {
+        let ctrl = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("kugua-update-cleanup".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*ctrl.bg_wake;
+                if let Ok(guard) = lock.lock() {
+                    if !*guard && !ctrl.bg_stop.load(Ordering::Relaxed) {
+                        let _ = cvar.wait_timeout(guard, Duration::from_secs(6));
+                    }
+                }
+                if ctrl.bg_stop.load(Ordering::Relaxed) || ctrl.update_busy.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let staging_root = std::env::temp_dir().join("KuguaGC-Update");
+                if let Ok(meta) = std::fs::symlink_metadata(&staging_root) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        let _ = std::fs::remove_dir_all(&staging_root);
+                    }
+                }
+            });
     }
 
     pub fn backend(&self) -> &Arc<BackendBridge> {
@@ -481,8 +507,10 @@ impl GuiController {
                 }
             }
             "trim_single_process" => {
-                let identity: ProcessIdentity = parse_field(&params, "identity")?;
+                let mut identity: ProcessIdentity = parse_field(&params, "identity")?;
                 let process_name: String = parse_field(&params, "process_name")?;
+                identity.normalized_image_path =
+                    normalize_proc_path(&identity.normalized_image_path, &process_name);
                 match self.backend.dispatch(IpcCommand::TrimSingleProcess {
                     identity,
                     process_name,
@@ -508,8 +536,10 @@ impl GuiController {
                 }
             }
             "freeze_process" => {
-                let identity: ProcessIdentity = parse_field(&params, "identity")?;
+                let mut identity: ProcessIdentity = parse_field(&params, "identity")?;
                 let process_name: String = parse_field(&params, "process_name")?;
+                identity.normalized_image_path =
+                    normalize_proc_path(&identity.normalized_image_path, &process_name);
                 let trim_after_suspend = params
                     .get("trim_after_suspend")
                     .and_then(Value::as_bool)
@@ -524,8 +554,10 @@ impl GuiController {
                 }
             }
             "thaw_process" => {
-                let identity: ProcessIdentity = parse_field(&params, "identity")?;
+                let mut identity: ProcessIdentity = parse_field(&params, "identity")?;
                 let process_name: String = parse_field(&params, "process_name")?;
+                identity.normalized_image_path =
+                    normalize_proc_path(&identity.normalized_image_path, &process_name);
                 match self.backend.dispatch(IpcCommand::ThawProcess {
                     identity,
                     process_name,
@@ -538,12 +570,16 @@ impl GuiController {
                 let findings: Vec<ShadowProcessFinding> = parse_field(&params, "findings")?;
                 let actions: Vec<PlanAction> = findings
                     .into_iter()
-                    .map(|f| PlanAction::TerminateShadowProcess {
-                        identity: f.identity,
-                        process_name: f.process_name,
-                        signature_id: f.signature_id,
-                        graceful_first: true,
-                        grace_wait_ms: 3000,
+                    .map(|mut f| {
+                        f.identity.normalized_image_path =
+                            normalize_proc_path(&f.identity.normalized_image_path, &f.process_name);
+                        PlanAction::TerminateShadowProcess {
+                            identity: f.identity,
+                            process_name: f.process_name,
+                            signature_id: f.signature_id,
+                            graceful_first: true,
+                            grace_wait_ms: 3000,
+                        }
                     })
                     .collect();
                 let plan = ExecutionPlan {
@@ -1102,11 +1138,7 @@ impl GuiController {
     }
 
     fn is_portable_runtime(&self) -> bool {
-        let has_marker = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join(".portable").exists()))
-            .unwrap_or(false);
-        has_marker || self.current_config().portable_mode
+        kugua_sys::detect_prefer_portable_update(self.current_config().portable_mode)
     }
 
     pub fn spawn_update_check(self: &Arc<Self>, auto_install_if_newer: bool) {
