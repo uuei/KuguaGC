@@ -318,3 +318,73 @@ pub fn show_native_error_dialog(title: &str, message: &str) {
         eprintln!("[{title}] {message}");
     }
 }
+
+/// Process-lifetime guard ensuring only ONE interactive `KuguaGC.exe` desktop window runs per
+/// Windows user session. Dropping the guard releases the kernel mutex and stops the activation watcher.
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    inner: win::handles::WinSingleInstanceGuard,
+}
+
+impl SingleInstanceGuard {
+    /// Starts a zero-polling background listener that invokes `on_activate` whenever a second
+    /// launch tries to open `KuguaGC.exe`, and `on_replace_exit` when an elevated relaunch takes over.
+    pub fn start_watchers(
+        &self,
+        on_activate: Arc<dyn Fn() + Send + Sync>,
+        on_replace_exit: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.start_watchers(on_activate, on_replace_exit);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (on_activate, on_replace_exit);
+        }
+    }
+}
+
+pub enum SingleInstanceOutcome {
+    Primary(SingleInstanceGuard),
+    AlreadyRunning,
+}
+
+/// Acquires the per-session KuguaGC single-instance mutex.
+/// - Normal second launch: signals the existing instance to unhide/focus (when `signal_activate` is true)
+///   and returns `SingleInstanceOutcome::AlreadyRunning`.
+/// - Elevated relaunch (`replace_existing = true`): signals the existing non-elevated instance to exit
+///   cleanly and waits up to 3s for mutex handoff.
+pub fn acquire_single_instance(
+    replace_existing: bool,
+    signal_activate: bool,
+) -> SingleInstanceOutcome {
+    #[cfg(target_os = "windows")]
+    {
+        match win::handles::acquire_single_instance(replace_existing, signal_activate) {
+            win::handles::WinSingleInstanceOutcome::Primary(inner) => {
+                SingleInstanceOutcome::Primary(SingleInstanceGuard { inner })
+            }
+            win::handles::WinSingleInstanceOutcome::AlreadyRunning => {
+                SingleInstanceOutcome::AlreadyRunning
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (replace_existing, signal_activate);
+        SingleInstanceOutcome::Primary(SingleInstanceGuard {})
+    }
+}
+
+/// Restores a minimized/hidden top-level Windows window and brings it cleanly to the foreground.
+pub fn bring_window_to_foreground(hwnd_raw: isize) {
+    #[cfg(target_os = "windows")]
+    {
+        win::handles::bring_window_to_foreground(hwnd_raw);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = hwnd_raw;
+    }
+}

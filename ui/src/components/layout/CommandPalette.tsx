@@ -76,7 +76,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         ? [
             {
               id: 'theme-jade',
-              label: isZh ? '切换至翡翠动效主题（视频同款）' : 'Switch to Jade Studio Kinetic Theme',
+              label: isZh ? '切换至翡翠主题' : 'Switch to Jade Theme',
               group: isZh ? '快捷操作' : 'Actions',
               icon: Sparkles,
               run: () => {
@@ -90,7 +90,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         ? [
             {
               id: 'theme-dark',
-              label: isZh ? '切换至深色碳素主题（图2风格）' : 'Switch to Obsidian Dark Theme',
+              label: isZh ? '切换至深色碳素主题' : 'Switch to Obsidian Dark Theme',
               group: isZh ? '快捷操作' : 'Actions',
               icon: Moon,
               run: () => {

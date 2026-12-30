@@ -1712,10 +1712,27 @@ pub fn build_cleanup_plan(
             continue;
         }
 
+        // Large ephemeral temp/cache batches (e.g. 35,000+ files or >= 512 MiB inside `%TEMP%`,
+        // `uv\cache`, `pip\Cache`) stall Windows Explorer's `SHFileOperationW(Recycle Bin)` for 10+
+        // minutes and overflow `$Recycle.Bin`. For interactive safe cleanups of these ephemeral
+        // caches, route directly to TOCTOU-free handle-pinned deletion while preserving Recycle Bin
+        // rollback for small batches and all Review / AI Model / Project Artifact items.
+        let use_fast_bulk_delete = !automated
+            && c.risk == RiskLevel::Safe
+            && !c.matched_files.is_empty()
+            && (c.matched_files.len() > 100 || c.estimated_bytes >= 512 * 1024 * 1024)
+            && matches!(
+                c.category,
+                CleanupCategory::SystemTemp
+                    | CleanupCategory::DevCache
+                    | CleanupCategory::AiIde
+                    | CleanupCategory::Winapp2
+            );
+
         if !c.matched_files.is_empty() {
             let per_file_est = c.estimated_bytes / (c.matched_files.len() as u64).max(1);
             for file_path in &c.matched_files {
-                if c.use_recycle_bin && !explicit_permanent_override {
+                if c.use_recycle_bin && !explicit_permanent_override && !use_fast_bulk_delete {
                     actions.push(PlanAction::RecycleFile {
                         rule_id: c.rule_id.clone(),
                         path: file_path.clone(),
@@ -1728,7 +1745,7 @@ pub fn build_cleanup_plan(
                         path: file_path.clone(),
                         estimated_bytes: per_file_est,
                         risk: c.risk,
-                        explicit_user_override: explicit_permanent_override,
+                        explicit_user_override: explicit_permanent_override || use_fast_bulk_delete,
                     });
                 }
             }
@@ -1780,14 +1797,31 @@ pub fn execute_validated_plan_with_tracker(
 ) -> ExecutionReport {
     let now = Utc::now();
     let plan = validated.plan();
+    let bulk_mode = validated.approved_actions().len() > 25;
     let mut results = Vec::new();
+    let mut ok_samples = 0usize;
+    let mut err_samples = 0usize;
+    let mut lock_lookups = 0usize;
     let mut total_reclaimed = 0u64;
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let blocked = validated.rejected_actions().len();
+    let mut deleted_parent_dirs: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    #[derive(Default)]
+    struct BulkAuditBucket {
+        succeeded: usize,
+        failed: usize,
+        bytes: u64,
+        sample_target: String,
+        restore_hint: Option<String>,
+        first_error: Option<String>,
+    }
+    let mut bulk_audit: std::collections::HashMap<(&'static str, Option<String>), BulkAuditBucket> =
+        std::collections::HashMap::new();
 
     if !plan.dry_run {
-        for (summary, violation) in validated.rejected_actions() {
+        for (summary, violation) in validated.rejected_actions().iter().take(25) {
             let _ = audit.append(&AuditRecord {
                 timestamp: now,
                 plan_id: plan.plan_id.clone(),
@@ -1812,20 +1846,35 @@ pub fn execute_validated_plan_with_tracker(
                 ..
             } => {
                 let target_str = path.to_string_lossy().into_owned();
+                let actual_bytes = std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .unwrap_or(*estimated_bytes);
                 if plan.dry_run {
                     (
                         "recycle_file",
                         Some(rule_id.clone()),
                         target_str,
                         Ok(()),
-                        *estimated_bytes,
+                        actual_bytes,
                         Some("Dry-run: would move to Windows Recycle Bin".to_string()),
                     )
                 } else {
-                    let res = hal
-                        .move_to_recycle_bin(path)
-                        .map_err(|err| enrich_lock_error(path, err, hal));
-                    let reclaimed = if res.is_ok() { *estimated_bytes } else { 0 };
+                    let res = hal.move_to_recycle_bin(path).map_err(|err| {
+                        if !bulk_mode || lock_lookups < 3 {
+                            lock_lookups += 1;
+                            enrich_lock_error(path, err, hal)
+                        } else {
+                            err
+                        }
+                    });
+                    if res.is_ok() && bulk_mode {
+                        if let Some(parent) = path.parent() {
+                            deleted_parent_dirs.insert(parent.to_path_buf());
+                        }
+                    }
+                    let reclaimed = if res.is_ok() { actual_bytes } else { 0 };
                     (
                         "recycle_file",
                         Some(rule_id.clone()),
@@ -1843,20 +1892,35 @@ pub fn execute_validated_plan_with_tracker(
                 ..
             } => {
                 let target_str = path.to_string_lossy().into_owned();
+                let actual_bytes = std::fs::symlink_metadata(path)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .unwrap_or(*estimated_bytes);
                 if plan.dry_run {
                     (
                         "permanent_delete",
                         Some(rule_id.clone()),
                         target_str,
                         Ok(()),
-                        *estimated_bytes,
+                        actual_bytes,
                         None,
                     )
                 } else {
-                    let res = hal
-                        .permanent_delete(path)
-                        .map_err(|err| enrich_lock_error(path, err, hal));
-                    let reclaimed = if res.is_ok() { *estimated_bytes } else { 0 };
+                    let res = hal.permanent_delete(path).map_err(|err| {
+                        if !bulk_mode || lock_lookups < 3 {
+                            lock_lookups += 1;
+                            enrich_lock_error(path, err, hal)
+                        } else {
+                            err
+                        }
+                    });
+                    if res.is_ok() && bulk_mode {
+                        if let Some(parent) = path.parent() {
+                            deleted_parent_dirs.insert(parent.to_path_buf());
+                        }
+                    }
+                    let reclaimed = if res.is_ok() { actual_bytes } else { 0 };
                     (
                         "permanent_delete",
                         Some(rule_id.clone()),
@@ -2183,28 +2247,107 @@ pub fn execute_validated_plan_with_tracker(
         };
 
         if !plan.dry_run {
+            if bulk_mode {
+                let entry = bulk_audit
+                    .entry((action_name, rule_id.clone()))
+                    .or_default();
+                if entry.sample_target.is_empty() {
+                    entry.sample_target = target.clone();
+                }
+                if entry.restore_hint.is_none() {
+                    entry.restore_hint = restore_hint.clone();
+                }
+                if ok {
+                    entry.succeeded += 1;
+                    entry.bytes = entry.bytes.saturating_add(bytes);
+                } else {
+                    entry.failed += 1;
+                    if entry.first_error.is_none() {
+                        entry.first_error = err_str.clone();
+                    }
+                }
+            } else {
+                let _ = audit.append(&AuditRecord {
+                    timestamp: Utc::now(),
+                    plan_id: plan.plan_id.clone(),
+                    action: action_name.to_string(),
+                    rule_id,
+                    target: target.clone(),
+                    dry_run: false,
+                    success: ok,
+                    bytes_reclaimed: bytes,
+                    restore_hint: restore_hint.clone(),
+                    error: err_str.clone(),
+                });
+            }
+        }
+
+        let keep_sample = !bulk_mode || (ok && ok_samples < 60) || (!ok && err_samples < 60);
+        if keep_sample {
+            if ok {
+                ok_samples += 1;
+            } else {
+                err_samples += 1;
+            }
+            results.push(ActionExecutionResult {
+                action_summary: action_name.to_string(),
+                target,
+                success: ok,
+                bytes_reclaimed: bytes,
+                error: err_str,
+                restore_hint,
+            });
+        }
+    }
+
+    if !plan.dry_run && bulk_mode {
+        // Safely prune newly-emptied nested subdirectories inside cleaned temp/cache containers
+        // (deepest first; `remove_dir` ONLY succeeds on completely empty directories and skips
+        // named container roots such as `Temp`, `Cache`, `Local`, `AppData`, `Packages`).
+        if !deleted_parent_dirs.is_empty() {
+            let mut dirs: Vec<PathBuf> = deleted_parent_dirs.into_iter().collect();
+            dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+            for dir in dirs {
+                if dir.components().count() < 4 {
+                    continue;
+                }
+                let leaf = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    leaf.as_str(),
+                    "temp" | "tmp" | "cache" | "caches" | "local" | "appdata" | "packages"
+                ) {
+                    continue;
+                }
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+
+        for ((action_name, rule_id), bucket) in bulk_audit {
+            let summary_target = format!(
+                "{} (+{} ok, {} skipped)",
+                bucket.sample_target, bucket.succeeded, bucket.failed
+            );
             let _ = audit.append(&AuditRecord {
                 timestamp: Utc::now(),
                 plan_id: plan.plan_id.clone(),
                 action: action_name.to_string(),
                 rule_id,
-                target: target.clone(),
+                target: summary_target,
                 dry_run: false,
-                success: ok,
-                bytes_reclaimed: bytes,
-                restore_hint: restore_hint.clone(),
-                error: err_str.clone(),
+                success: bucket.succeeded > 0 || bucket.failed == 0,
+                bytes_reclaimed: bucket.bytes,
+                restore_hint: bucket.restore_hint,
+                error: if bucket.failed > 0 {
+                    bucket.first_error
+                } else {
+                    None
+                },
             });
         }
-
-        results.push(ActionExecutionResult {
-            action_summary: action_name.to_string(),
-            target,
-            success: ok,
-            bytes_reclaimed: bytes,
-            error: err_str,
-            restore_hint,
-        });
     }
 
     ExecutionReport {

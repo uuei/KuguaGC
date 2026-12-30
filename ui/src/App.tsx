@@ -71,7 +71,7 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-1)]">
+      <div className="kugua-stage flex h-screen w-screen overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-1)]">
         {/* Flush Architectural Sidebar (Quarra Labs layout) */}
         <Sidebar onOpenCommandPalette={() => setCmdOpen(true)} />
 

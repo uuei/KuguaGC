@@ -27,6 +27,7 @@ enum UserEvent {
     EvalJs(String),
     WindowAction(String),
     TrayWake,
+    ActivateWindow,
 }
 
 #[derive(Deserialize)]
@@ -141,7 +142,11 @@ fn build_webview_with_context(
     Ok((webview, web_context))
 }
 
-pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> {
+pub fn run(
+    backend: BackendBridge,
+    start_minimized: bool,
+    instance_guard: kugua_sys::SingleInstanceGuard,
+) -> anyhow::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -185,7 +190,7 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
 
     let initial_bg = match initial_cfg.theme {
         kugua_domain::types::UiTheme::Dark => (9, 9, 11, 255),
-        kugua_domain::types::UiTheme::Jade => (243, 244, 240, 255),
+        kugua_domain::types::UiTheme::Jade => (240, 244, 240, 255),
         kugua_domain::types::UiTheme::Light => (247, 247, 249, 255),
     };
 
@@ -219,6 +224,19 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
         }
     };
 
+    let activate_proxy = proxy.clone();
+    let replace_proxy = proxy.clone();
+    instance_guard.start_watchers(
+        Arc::new(move || {
+            let _ = activate_proxy.send_event(UserEvent::ActivateWindow);
+        }),
+        Arc::new(move || {
+            let _ =
+                replace_proxy.send_event(UserEvent::WindowAction("exit_and_restore".to_string()));
+        }),
+    );
+    let mut instance_guard_slot = Some(instance_guard);
+
     if !start_minimized {
         window.set_visible(true);
         window.set_focus();
@@ -226,11 +244,14 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
 
     let exit_app_cleanly = |window: &tao::window::Window,
                             tray: &mut Option<NativeTray>,
+                            guard: &mut Option<kugua_sys::SingleInstanceGuard>,
                             controller: &Arc<GuiController>,
                             control_flow: &mut ControlFlow| {
         window.set_visible(false);
         // Drop the tray icon immediately so Windows removes it cleanly (no ghost tray icon).
         let _ = tray.take();
+        // Release single-instance mutex before exit so elevated relaunch takes over instantaneously.
+        let _ = guard.take();
         // Restore managed EcoQoS / suspended processes and cancel scans with a strict 1.2s bound.
         controller.shutdown_bounded(std::time::Duration::from_millis(1200));
         *control_flow = ControlFlow::Exit;
@@ -249,7 +270,20 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
             } => {
                 // OS-level WM_CLOSE (e.g., taskbar right-click -> Close or Alt+F4) exits cleanly;
                 // clicking the in-app close button still sends `close_to_tray` to stay resident.
-                exit_app_cleanly(&window, &mut tray, &controller, control_flow);
+                exit_app_cleanly(
+                    &window,
+                    &mut tray,
+                    &mut instance_guard_slot,
+                    &controller,
+                    control_flow,
+                );
+            }
+            Event::UserEvent(UserEvent::ActivateWindow) => {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+                use tao::platform::windows::WindowExtWindows;
+                kugua_sys::bring_window_to_foreground(window.hwnd());
             }
             Event::UserEvent(UserEvent::EvalJs(script)) => {
                 let _ = webview.evaluate_script(&script);
@@ -276,11 +310,23 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
                     if tray.as_ref().is_some_and(NativeTray::is_real_tray) {
                         window.set_visible(false);
                     } else {
-                        exit_app_cleanly(&window, &mut tray, &controller, control_flow);
+                        exit_app_cleanly(
+                            &window,
+                            &mut tray,
+                            &mut instance_guard_slot,
+                            &controller,
+                            control_flow,
+                        );
                     }
                 }
                 "exit_and_restore" => {
-                    exit_app_cleanly(&window, &mut tray, &controller, control_flow);
+                    exit_app_cleanly(
+                        &window,
+                        &mut tray,
+                        &mut instance_guard_slot,
+                        &controller,
+                        control_flow,
+                    );
                 }
                 _ => {}
             },
@@ -293,6 +339,8 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
                                 window.set_visible(true);
                                 window.set_minimized(false);
                                 window.set_focus();
+                                use tao::platform::windows::WindowExtWindows;
+                                kugua_sys::bring_window_to_foreground(window.hwnd());
                             }
                             TrayAction::QuickGentleTrim => {
                                 let _ = controller.backend().dispatch(IpcCommand::TrimMemory {
@@ -329,7 +377,13 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
                     }
                 }
                 if should_exit {
-                    exit_app_cleanly(&window, &mut tray, &controller, control_flow);
+                    exit_app_cleanly(
+                        &window,
+                        &mut tray,
+                        &mut instance_guard_slot,
+                        &controller,
+                        control_flow,
+                    );
                 }
             }
             _ => {}

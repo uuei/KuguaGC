@@ -655,6 +655,53 @@ impl SafetyValidator {
             .collect();
         let user_excluded = whitelist.config().whitelist.normalized_process_set();
 
+        let use_parent_cache = plan.actions.len() > 25;
+        let mut verified_parents: HashSet<std::path::PathBuf> = HashSet::new();
+
+        let mut validate_path_for_plan = |path: &Path| -> Result<(), SafetyViolation> {
+            if !use_parent_cache {
+                return self.validate_cleanup_path(path, whitelist, hal);
+            }
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    if !verified_parents.contains(parent) {
+                        Self::validate_path_syntax(parent)?;
+                        match hal.is_reparse_or_symlink(parent) {
+                            Ok(false) => {}
+                            Ok(true) | Err(_) => {
+                                return Err(SafetyViolation::ReparsePointBlocked(
+                                    parent.to_string_lossy().into_owned(),
+                                ));
+                            }
+                        }
+                        if hal.canonicalize_final_path(parent).is_err() {
+                            return Err(SafetyViolation::ReparsePointBlocked(
+                                parent.to_string_lossy().into_owned(),
+                            ));
+                        }
+                        verified_parents.insert(parent.to_path_buf());
+                    }
+
+                    // Fast leaf verification for regular non-symlink files inside a verified parent.
+                    // Directories still undergo full `validate_cleanup_path` (including protected marker scan).
+                    if let Ok(meta) = std::fs::symlink_metadata(path) {
+                        if meta.file_type().is_symlink() {
+                            return Err(SafetyViolation::ReparsePointBlocked(
+                                path.to_string_lossy().into_owned(),
+                            ));
+                        }
+                        if meta.is_file() {
+                            let norm_win = Self::validate_path_syntax(path)?;
+                            let raw = path.to_string_lossy();
+                            self.validate_normalized_cleanup_policy(&norm_win, &raw, whitelist)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            self.validate_cleanup_path(path, whitelist, hal)
+        };
+
         for action in &plan.actions {
             let check = match action {
                 PlanAction::RecycleFile {
@@ -672,7 +719,7 @@ impl SafetyValidator {
                     } else if disabled_rules.contains(rule_id) {
                         Err(SafetyViolation::ExcludedPath(format!("rule {rule_id}")))
                     } else {
-                        self.validate_cleanup_path(path, whitelist, hal)
+                        validate_path_for_plan(path)
                     }
                 }
                 PlanAction::PermanentDeleteFile {
@@ -697,7 +744,7 @@ impl SafetyValidator {
                             path.to_string_lossy().into_owned(),
                         ))
                     } else {
-                        self.validate_cleanup_path(path, whitelist, hal)
+                        validate_path_for_plan(path)
                     }
                 }
                 PlanAction::VacuumSqlite { rule_id, path, .. } => {

@@ -331,8 +331,8 @@ export function CleanerPage() {
                     </div>
                     <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--ink-3)]">
                       {isZh
-                        ? `闲置 ${item.idle_days} 天 · ${item.matched_files.length || 1} 项 · ${item.path}`
-                        : `Idle ${item.idle_days}d · ${item.matched_files.length || 1} targets · ${item.path}`}
+                        ? `闲置 ${item.idle_days} 天 · ${item.matched_file_count ?? (item.matched_files.length || 1)} 项 · ${item.path}`
+                        : `Idle ${item.idle_days}d · ${item.matched_file_count ?? (item.matched_files.length || 1)} targets · ${item.path}`}
                     </div>
                   </div>
                 </div>

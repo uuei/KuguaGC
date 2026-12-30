@@ -128,32 +128,32 @@
   }
 
   /* ==========================================================================
-     Theme 3: Jade Studio (1:1 Pixel-Sampled from 1.mp4)
-     Warm Porcelain Sage (#F3F4F0) + Ceramic White (#FCFCFA) +
-     Deep Pine (#122722) + Botanical Emerald (#0D9173) + Persimmon (#EB723F)
+     Theme 3: Jade Liquid Glass
+     Porcelain Mist (#F0F4F0) + Frosted Ceramic Glass + Deep Pine (#122722) +
+     Botanical Emerald (#0D9173) + Persimmon (#EB723F)
      ========================================================================== */
   [data-theme="jade"] {
     color-scheme: light;
 
-    --bg-canvas: #f2f4f0;
-    --bg-sidebar: #ebeee9;
-    --bg-panel: #fcfcfa;
-    --bg-elevated: #f5f7f4;
-    --bg-hover: #edf1ec;
+    --bg-canvas: #eef3ef;
+    --bg-sidebar: rgba(235, 241, 237, 0.72);
+    --bg-panel: rgba(255, 255, 255, 0.74);
+    --bg-elevated: rgba(244, 248, 245, 0.72);
+    --bg-hover: rgba(18, 39, 34, 0.055);
     --bg-active: #122722;
     --active-ink: #fcfcfa;
-    --bg-input: #f6f8f5;
-    --bg-code: #eef2ee;
-    --bg-track: #d7dfdc;
+    --bg-input: rgba(255, 255, 255, 0.76);
+    --bg-code: rgba(234, 241, 237, 0.84);
+    --bg-track: rgba(18, 39, 34, 0.11);
 
-    --line: rgba(18, 39, 34, 0.08);
-    --line-strong: rgba(18, 39, 34, 0.14);
+    --line: rgba(18, 39, 34, 0.085);
+    --line-strong: rgba(18, 39, 34, 0.15);
     --line-subtle: rgba(18, 39, 34, 0.055);
 
     --ink-1: #122722;
-    --ink-2: #485d56;
-    --ink-3: #7c9089;
-    --ink-muted: #9baba5;
+    --ink-2: #445a53;
+    --ink-3: #6f847d;
+    --ink-muted: #93a59f;
 
     --accent: #0d9173;
     --accent-bright: #0a7b60;
@@ -162,7 +162,7 @@
     --accent-callout-bg: #132d27;
     --accent-callout-border: #1e4239;
 
-    /* High-contrast Deep Pine CTA (matches 1.mp4 Copy button & active nav pill) */
+    /* High-contrast Deep Pine CTA */
     --cta-bg: #122722;
     --cta-bg-hover: #1b3831;
     --cta-ink: #fcfcfa;
@@ -183,9 +183,16 @@
     --bar-muted: #b9c5c0;
     --bar-muted-hi: #0d9173;
 
-    /* Jade Studio physical ceramic card shadow */
-    --jade-shadow: 0 12px 30px -10px rgba(18, 39, 34, 0.09), 0 2px 6px rgba(18, 39, 34, 0.04);
-    --jade-shadow-lift: 0 22px 42px -12px rgba(18, 39, 34, 0.18), 0 4px 12px rgba(18, 39, 34, 0.06);
+    /* Jade Liquid Glass optical elevation shadows */
+    --jade-shadow:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.94),
+      inset 0 -1px 2px rgba(13, 145, 115, 0.05),
+      0 14px 34px -14px rgba(18, 39, 34, 0.12),
+      0 2px 6px rgba(18, 39, 34, 0.045);
+    --jade-shadow-lift:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.98),
+      0 24px 44px -14px rgba(18, 39, 34, 0.20),
+      0 4px 12px rgba(18, 39, 34, 0.06);
 
     --ease-liquid: cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -210,6 +217,21 @@
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     user-select: none;
+  }
+
+  /* Subtle organic botanical mist behind Jade workspace so frosted Liquid Glass genuinely refracts light */
+  [data-theme="jade"] .kugua-stage {
+    background:
+      radial-gradient(62% 54% at 14% 12%, rgba(13, 145, 115, 0.13) 0%, rgba(13, 145, 115, 0) 70%),
+      radial-gradient(48% 48% at 88% 18%, rgba(235, 185, 118, 0.14) 0%, rgba(235, 185, 118, 0) 72%),
+      radial-gradient(56% 52% at 54% 94%, rgba(74, 179, 146, 0.12) 0%, rgba(74, 179, 146, 0) 74%),
+      linear-gradient(180deg, #eff4f0 0%, #eaf0ec 100%);
+  }
+
+  [data-theme="jade"] aside,
+  [data-theme="jade"] header {
+    backdrop-filter: blur(22px) saturate(145%);
+    -webkit-backdrop-filter: blur(22px) saturate(145%);
   }
 
   input,
@@ -260,16 +282,63 @@
 
   [data-theme="jade"] .qc-panel {
     border-radius: 20px;
-    border-color: rgba(255, 255, 255, 0.72);
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.80) 0%, rgba(246, 250, 247, 0.62) 100%);
+    backdrop-filter: blur(24px) saturate(160%);
+    -webkit-backdrop-filter: blur(24px) saturate(160%);
+    border-color: rgba(255, 255, 255, 0.86);
     box-shadow: var(--jade-shadow);
   }
 
   [data-theme="jade"] .qc-inset {
     border-radius: 14px;
+    background: rgba(255, 255, 255, 0.56);
+    border-color: rgba(255, 255, 255, 0.72);
   }
 
   [data-theme="jade"] .qc-btn {
     border-radius: 9999px;
+  }
+
+  /* Optical Frosted Liquid Glass Card (Jade Light Ceramic Glass) */
+  .jade-glass {
+    position: relative;
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.82) 0%, rgba(247, 251, 248, 0.60) 100%);
+    backdrop-filter: blur(26px) saturate(165%);
+    -webkit-backdrop-filter: blur(26px) saturate(165%);
+    border: 1px solid rgba(255, 255, 255, 0.88);
+    box-shadow: var(--jade-shadow);
+  }
+
+  /* Optical Frosted Liquid Glass Capsule / Pill */
+  .jade-glass-pill {
+    position: relative;
+    background: linear-gradient(160deg, rgba(255, 255, 255, 0.86) 0%, rgba(246, 250, 247, 0.68) 100%);
+    backdrop-filter: blur(22px) saturate(155%);
+    -webkit-backdrop-filter: blur(22px) saturate(155%);
+    border: 1px solid rgba(255, 255, 255, 0.92);
+    box-shadow:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.96),
+      0 10px 26px -12px rgba(18, 39, 34, 0.13),
+      0 2px 5px rgba(18, 39, 34, 0.04);
+  }
+
+  /* Deep Pine Liquid Glass Card (high-contrast emerald glass hero surface with top specular bevel) */
+  .jade-glass-dark {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(
+      148deg,
+      rgba(22, 54, 46, 0.95) 0%,
+      rgba(14, 34, 29, 0.92) 55%,
+      rgba(18, 46, 39, 0.96) 100%
+    );
+    backdrop-filter: blur(26px) saturate(160%);
+    -webkit-backdrop-filter: blur(26px) saturate(160%);
+    border: 1px solid rgba(118, 226, 194, 0.22);
+    box-shadow:
+      inset 0 1.5px 1px rgba(255, 255, 255, 0.20),
+      inset 0 -1px 2px rgba(13, 145, 115, 0.22),
+      0 20px 40px -16px rgba(11, 29, 25, 0.44);
   }
 
   .qc-inset {

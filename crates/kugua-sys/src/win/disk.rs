@@ -273,6 +273,8 @@ pub fn permanent_delete_safe(path: &Path) -> anyhow::Result<()> {
         dir: path.to_path_buf(),
         depth: 0,
     }];
+    let mut deleted_any = false;
+    let mut first_locked_err: Option<anyhow::Error> = None;
 
     while let Some(step) = stack.pop() {
         match step {
@@ -294,14 +296,23 @@ pub fn permanent_delete_safe(path: &Path) -> anyhow::Result<()> {
                 }
 
                 stack.push(Step::RemoveDir(dir.clone()));
-                for entry in std::fs::read_dir(&dir)? {
-                    let entry = entry?;
+                let rd = match std::fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    Err(err) => {
+                        if first_locked_err.is_none() {
+                            first_locked_err = Some(err.into());
+                        }
+                        continue;
+                    }
+                };
+                for entry in rd.flatten() {
                     let child = entry.path();
                     let c_wide = to_wide_null_checked(&child.to_string_lossy())?;
                     let c_attrs = unsafe { GetFileAttributesW(c_wide.as_ptr()) };
-                    if c_attrs == INVALID_FILE_ATTRIBUTES
-                        || (c_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                    {
+                    if c_attrs == INVALID_FILE_ATTRIBUTES {
+                        continue;
+                    }
+                    if (c_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                         anyhow::bail!(
                             "Nested reparse point blocked during delete: {}",
                             child.display()
@@ -313,13 +324,31 @@ pub fn permanent_delete_safe(path: &Path) -> anyhow::Result<()> {
                             depth: depth + 1,
                         });
                     } else {
-                        delete_handle_pinned_non_reparse(&child, false)?;
+                        match delete_handle_pinned_non_reparse(&child, false) {
+                            Ok(()) => deleted_any = true,
+                            Err(err) => {
+                                if first_locked_err.is_none() {
+                                    first_locked_err = Some(err);
+                                }
+                            }
+                        }
                     }
                 }
             }
-            Step::RemoveDir(dir) => {
-                delete_handle_pinned_non_reparse(&dir, true)?;
-            }
+            Step::RemoveDir(dir) => match delete_handle_pinned_non_reparse(&dir, true) {
+                Ok(()) => deleted_any = true,
+                Err(err) => {
+                    if first_locked_err.is_none() {
+                        first_locked_err = Some(err);
+                    }
+                }
+            },
+        }
+    }
+
+    if !deleted_any {
+        if let Some(err) = first_locked_err {
+            return Err(err);
         }
     }
 

@@ -586,22 +586,44 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
     const isZh = get().config?.language !== 'en_us';
     try {
       const report = await backend.executeCleanup(items, dryRun, permanentOverride);
-      if (!dryRun) {
+      const anyCleaned = report.succeeded > 0 || report.total_bytes_reclaimed > 0;
+      if (!dryRun && anyCleaned) {
         const cleanedIds = new Set(items.map((i) => i.id));
         set((s) => ({ candidates: s.candidates.filter((c) => !cleanedIds.has(c.id)) }));
       }
       await get().refreshTelemetry();
       await get().refreshAuditLogs();
-      get().showToast(
-        dryRun
-          ? isZh
+
+      if (dryRun) {
+        get().showToast(
+          isZh
             ? `预演清单：${items.length} 项预计可释放 ${formatBytes(report.total_bytes_reclaimed)}`
-            : `Preview: ${items.length} targets, ~${formatBytes(report.total_bytes_reclaimed)}`
-          : isZh
+            : `Preview: ${items.length} targets, ~${formatBytes(report.total_bytes_reclaimed)}`,
+          'info',
+        );
+      } else if (!anyCleaned && (report.failed > 0 || report.blocked > 0)) {
+        const firstErr = report.results.find((r) => !r.success && r.error)?.error ?? '';
+        get().showToast(
+          isZh
+            ? `清理未完成：${report.failed} 项被占用或无权限${firstErr ? `（${firstErr.slice(0, 80)}）` : ''}`
+            : `Cleanup incomplete: ${report.failed} locked/failed`,
+          'warn',
+        );
+      } else if (report.failed > 0) {
+        get().showToast(
+          isZh
+            ? `已清理 ${report.succeeded} 项，释放 ${formatBytes(report.total_bytes_reclaimed)}（${report.failed} 项正被系统占用已跳过）`
+            : `Cleaned ${report.succeeded} items (${formatBytes(report.total_bytes_reclaimed)}); skipped ${report.failed} in-use`,
+          'success',
+        );
+      } else {
+        get().showToast(
+          isZh
             ? `安全清理完成：成功 ${report.succeeded} 项，释放 ${formatBytes(report.total_bytes_reclaimed)}`
             : `Cleaned ${report.succeeded} items (${formatBytes(report.total_bytes_reclaimed)})`,
-        'success',
-      );
+          'success',
+        );
+      }
       return report;
     } catch (err) {
       get().showToast(String(err), 'warn');

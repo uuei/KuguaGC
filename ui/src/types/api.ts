@@ -112,6 +112,7 @@ export interface CleanupCandidate {
   reason_en: string;
   path: string;
   matched_files: string[];
+  matched_file_count?: number;
   estimated_bytes: number;
   idle_days: number;
   risk: RiskLevel;

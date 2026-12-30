@@ -292,7 +292,7 @@ export function Sidebar({ onOpenCommandPalette }: SidebarProps) {
           <div className="rounded-[9px] border border-[var(--line)] bg-[var(--bg-panel)] p-3">
             <div className="flex items-center justify-between text-[11px] text-[var(--ink-3)]">
               <span>{isZh ? '累计安全回收' : 'Safe reclaimed'}</span>
-              <span className="font-mono">v{status?.version ?? '2.2.2'}</span>
+              <span className="font-mono">v{status?.version ?? '2.2.3'}</span>
             </div>
             <div className="mt-1.5 flex items-baseline gap-1.5">
               <span className="tabular-nums text-[14px] font-semibold text-[var(--ink-1)]">

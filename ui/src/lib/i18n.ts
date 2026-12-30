@@ -25,22 +25,22 @@ export interface UiStrings {
 
 const ZH: UiStrings = {
   nav: {
-    dashboard: { label: '仪表盘', sub: '液态玻璃实时控制台 · 卡片支持拖拽重排' },
+    dashboard: { label: '仪表盘', sub: '实时内存、进程与磁盘资源总览' },
     memory: { label: '内存优化', sub: '支持温和瘦身、强力清 Standby 缓存与单进程直清' },
     processes: { label: '进程管理', sub: '真实物理工作集 · 滑出式父子血缘检视' },
     shadow: { label: '影子雷达', sub: 'ETW 血缘防 PID 复用 · 四维 100 分透明评分' },
     cleaner: { label: '空间清理', sub: '可调扫描强度 · 实时进度与秒停 · 直接清存储' },
     diskmap: { label: '磁盘分析', sub: '可控进度扫描 · 大目录与重复文件直接移入回收站' },
     audit: { label: '操作日志', sub: '全量安全审计与回收站可还原时间线' },
-    settings: { label: '设置', sub: '浅色/深色玻璃主题 · 语言 · 限速 · 曲线 · 自动更新与关于' },
+    settings: { label: '设置', sub: '界面主题 · 语言 · 限速策略 · 自动更新与关于' },
   },
   scanProfiles: {
     quiet: { label: '低扰静音', meta: '1 线程 · Windows 低 IO 优先级 · CPU < 8%' },
     balanced: { label: '标准平衡', meta: '最多 4 线程 · 均衡队列不卡前台' },
     turbo: { label: '极速全核', meta: '75% 核心封顶 · NVMe 高速突击' },
   },
-  themeLight: '浅色玻璃',
-  themeDark: '深色玻璃',
+  themeLight: '浅色纸感',
+  themeDark: '深色碳素',
   collapseSidebar: '折叠侧栏',
   expandSidebar: '展开侧栏',
   serviceRunning: '服务模式运行中',
@@ -61,14 +61,14 @@ const ZH: UiStrings = {
 
 const EN: UiStrings = {
   nav: {
-    dashboard: { label: 'Dashboard', sub: 'Liquid Glass real-time console · draggable Bento cards' },
+    dashboard: { label: 'Dashboard', sub: 'Real-time memory, process & storage overview' },
     memory: { label: 'Memory', sub: 'Gentle trim, Deep Standby purge & single-process release' },
     processes: { label: 'Processes', sub: 'True physical working set · slide-out lineage inspector' },
     shadow: { label: 'Shadow Radar', sub: 'PID-reuse-proof ETW lineage · transparent 4-dim scoring' },
     cleaner: { label: 'Cleaner', sub: 'Throttled intensity · live progress & stop · direct clean' },
     diskmap: { label: 'Disk Map', sub: 'Controllable scan · direct Recycle Bin for folders & dupes' },
     audit: { label: 'Audit Log', sub: 'Atomic safety audit journal & Recycle Bin timeline' },
-    settings: { label: 'Settings', sub: 'Light/Dark glass theme · language · throttle · Bezier · updates' },
+    settings: { label: 'Settings', sub: 'Theme · language · throttle · auto-updates & about' },
   },
   scanProfiles: {
     quiet: { label: 'Quiet Low-IO', meta: '1 thread · Windows background I/O · < 8% CPU' },

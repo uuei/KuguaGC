@@ -10,15 +10,15 @@ interface ChronographDialGaugeProps {
 }
 
 /**
- * 1:1 recreation of the 72-tick Swiss Chronograph Dial + NumberFlow odometer gauge from 1.mp4:
- * - Outer ceramic bezel with 72 precision radial ticks (every 5th major deep-pine tick)
+ * 72-tick Swiss Chronograph Dial + NumberFlow odometer gauge with frosted Liquid Glass bezel:
+ * - Outer translucent optical rim with 72 precision radial ticks
  * - Recessed sage track `#E5ECE8` + botanical emerald gradient arc (`#2DA685` -> `#0A6B53`)
  * - Crisp hollow white-centered emerald dot riding smoothly on the arc's leading tip
  * - Center rolling NumberFlow digits with rock-steady aligned `%` sign
  */
 export function ChronographDialGauge({
   percent,
-  subtitle = 'NumberFlow',
+  subtitle = '',
   size = 204,
   className,
 }: ChronographDialGaugeProps) {
@@ -39,7 +39,7 @@ export function ChronographDialGauge({
   return (
     <div
       className={cn(
-        'relative inline-flex shrink-0 items-center justify-center rounded-full bg-[#fcfcfa] shadow-[0_14px_34px_-12px_rgba(18,39,34,0.12),inset_0_1px_0_#ffffff]',
+        'relative inline-flex shrink-0 items-center justify-center rounded-full border border-white/90 bg-white/80 backdrop-blur-xl shadow-[inset_0_1.5px_1px_rgba(255,255,255,0.96),0_16px_36px_-14px_rgba(18,39,34,0.16)]',
         className,
       )}
       style={{ width: size, height: size }}

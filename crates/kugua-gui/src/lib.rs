@@ -18,15 +18,16 @@ pub fn run_app(
     backend: BackendBridge,
     start_minimized: bool,
     preview_port: u16,
+    instance_guard: kugua_sys::SingleInstanceGuard,
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     {
         let _ = preview_port;
-        win_app::run(backend, start_minimized)
+        win_app::run(backend, start_minimized, instance_guard)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = start_minimized;
+        let _ = (start_minimized, instance_guard);
         preview_server::run(backend, preview_port)
     }
 }

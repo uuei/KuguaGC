@@ -1885,7 +1885,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-cli"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1902,7 +1902,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-domain"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1922,7 +1922,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-gui"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1945,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-ipc"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "kugua-domain",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-service"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-sys"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "kugua-tray"
-version = "2.2.2"
+version = "2.2.3"
 dependencies = [
  "anyhow",
  "kugua-domain",

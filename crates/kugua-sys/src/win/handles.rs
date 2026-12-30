@@ -431,6 +431,7 @@ pub fn relaunch_self_elevated() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let verb = to_wide_null_checked("runas")?;
     let file = to_wide_null_checked(&exe.to_string_lossy())?;
+    let params = to_wide_null_checked("--replace-existing")?;
     let dir_wide = exe
         .parent()
         .map(|p| to_wide_null_checked(&p.to_string_lossy()))
@@ -443,7 +444,7 @@ pub fn relaunch_self_elevated() -> anyhow::Result<()> {
             ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            ptr::null(),
+            params.as_ptr(),
             dir_ptr,
             SW_SHOWNORMAL,
         )
@@ -536,5 +537,262 @@ pub fn show_native_error_dialog(title: &str, message: &str) {
             title_w.as_ptr(),
             MB_OK | MB_ICONERROR | MB_TOPMOST,
         );
+    }
+}
+
+const SINGLE_INSTANCE_MUTEX: &str = r"Local\KuguaGC_SingleInstance_v1";
+const SINGLE_INSTANCE_ACTIVATE_EVENT: &str = r"Local\KuguaGC_Activate_v1";
+const SINGLE_INSTANCE_REPLACE_EVENT: &str = r"Local\KuguaGC_ReplaceExit_v1";
+/// Grants Full Control to SYSTEM/Admins and `EVENT_MODIFY_STATE` (0x0002) ONLY to Interactive Users
+/// in the same desktop session so non-elevated second launches can wake an elevated window (and vice versa).
+const INTERACTIVE_SIGNAL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x0002;;;IU)";
+
+fn create_signallable_event(name: &str) -> Option<OwnedHandle> {
+    use windows_sys::Win32::System::Threading::CreateEventW;
+
+    let name_w = to_wide_null_checked(name).ok()?;
+    let sddl_w = to_wide_null_checked(INTERACTIVE_SIGNAL_SDDL).ok()?;
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    let sd_guard = if ok != 0 && !sd.is_null() {
+        Some(OwnedLocalAlloc(sd))
+    } else {
+        None
+    };
+    let sa = sd_guard.as_ref().map(|g| SECURITY_ATTRIBUTES {
+        nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: g.0,
+        bInheritHandle: 0,
+    });
+    let sa_ptr = sa.as_ref().map_or(ptr::null(), |s| s as *const _);
+    // SAFETY: Valid optional SECURITY_ATTRIBUTES and NUL-terminated UTF-16 event name.
+    let raw = unsafe { CreateEventW(sa_ptr, 0, 0, name_w.as_ptr()) };
+    OwnedHandle::from_raw(raw)
+}
+
+fn signal_named_event(name: &str) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+
+    let Ok(name_w) = to_wide_null_checked(name) else {
+        return false;
+    };
+    // SAFETY: Opening named event solely with EVENT_MODIFY_STATE to signal it.
+    let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) };
+    let Some(ev) = OwnedHandle::from_raw(raw) else {
+        return false;
+    };
+    // SAFETY: Valid event handle.
+    unsafe { SetEvent(ev.as_raw()) != 0 }
+}
+
+pub struct WinSingleInstanceGuard {
+    _mutex: OwnedHandle,
+    activate_event: Mutex<Option<OwnedHandle>>,
+    replace_event: Mutex<Option<OwnedHandle>>,
+    stop_event: Option<OwnedHandle>,
+    watcher: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl WinSingleInstanceGuard {
+    pub fn start_watchers(
+        &self,
+        on_activate: Arc<dyn Fn() + Send + Sync>,
+        on_replace_exit: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
+
+        let activate = self.activate_event.lock().ok().and_then(|mut g| g.take());
+        let replace = self.replace_event.lock().ok().and_then(|mut g| g.take());
+        let Some(stop_raw) = self.stop_event.as_ref().map(|h| h.as_raw() as usize) else {
+            return;
+        };
+        if activate.is_none() && replace.is_none() {
+            return;
+        }
+
+        let handle = std::thread::Builder::new()
+            .name("kugua-single-inst".to_string())
+            .spawn(move || {
+                let mut handles: Vec<HANDLE> = Vec::with_capacity(3);
+                let mut kinds: Vec<u8> = Vec::with_capacity(3);
+                handles.push(stop_raw as HANDLE);
+                kinds.push(0); // stop
+                if let Some(ref h) = activate {
+                    handles.push(h.as_raw());
+                    kinds.push(1); // activate
+                }
+                if let Some(ref h) = replace {
+                    handles.push(h.as_raw());
+                    kinds.push(2); // replace_exit
+                }
+                loop {
+                    // SAFETY: All handles in `handles` remain alive for the duration of this thread
+                    // (stop_event is owned by WinSingleInstanceGuard which joins this thread in Drop).
+                    let rc = unsafe {
+                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+                    };
+                    let Some(idx) = rc.checked_sub(WAIT_OBJECT_0).map(|v| v as usize) else {
+                        break;
+                    };
+                    let Some(&kind) = kinds.get(idx) else {
+                        break;
+                    };
+                    match kind {
+                        0 => break,
+                        1 => on_activate(),
+                        2 => {
+                            on_replace_exit();
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            })
+            .ok();
+
+        if let Ok(mut slot) = self.watcher.lock() {
+            *slot = handle;
+        }
+    }
+}
+
+impl Drop for WinSingleInstanceGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Threading::SetEvent;
+        if let Some(ref ev) = self.stop_event {
+            // SAFETY: Signals watcher thread to wake up and exit before handles drop.
+            unsafe {
+                SetEvent(ev.as_raw());
+            }
+        }
+        if let Ok(mut slot) = self.watcher.lock() {
+            if let Some(h) = slot.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+pub enum WinSingleInstanceOutcome {
+    Primary(WinSingleInstanceGuard),
+    AlreadyRunning,
+}
+
+fn try_create_instance_mutex() -> Result<OwnedHandle, u32> {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    let Ok(name_w) = to_wide_null_checked(SINGLE_INSTANCE_MUTEX) else {
+        return Err(ERROR_SUCCESS);
+    };
+    // SAFETY: NUL-terminated UTF-16 mutex name in `Local\` session namespace.
+    let raw = unsafe { CreateMutexW(ptr::null(), 0, name_w.as_ptr()) };
+    let last_err = unsafe { GetLastError() };
+    let Some(guard) = OwnedHandle::from_raw(raw) else {
+        return Err(last_err);
+    };
+    if last_err == ERROR_ALREADY_EXISTS {
+        drop(guard);
+        return Err(ERROR_ALREADY_EXISTS);
+    }
+    Ok(guard)
+}
+
+pub fn acquire_single_instance(
+    replace_existing: bool,
+    signal_activate: bool,
+) -> WinSingleInstanceOutcome {
+    use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+    if replace_existing {
+        let _ = signal_named_event(SINGLE_INSTANCE_REPLACE_EVENT);
+        for _ in 0..30 {
+            if let Ok(mutex) = try_create_instance_mutex() {
+                let activate_event = create_signallable_event(SINGLE_INSTANCE_ACTIVATE_EVENT);
+                let replace_event = create_signallable_event(SINGLE_INSTANCE_REPLACE_EVENT);
+                let stop_event =
+                    OwnedHandle::from_raw(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) });
+                return WinSingleInstanceOutcome::Primary(WinSingleInstanceGuard {
+                    _mutex: mutex,
+                    activate_event: Mutex::new(activate_event),
+                    replace_event: Mutex::new(replace_event),
+                    stop_event,
+                    watcher: Mutex::new(None),
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    match try_create_instance_mutex() {
+        Ok(mutex) => {
+            let activate_event = create_signallable_event(SINGLE_INSTANCE_ACTIVATE_EVENT);
+            let replace_event = create_signallable_event(SINGLE_INSTANCE_REPLACE_EVENT);
+            let stop_event =
+                OwnedHandle::from_raw(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) });
+            WinSingleInstanceOutcome::Primary(WinSingleInstanceGuard {
+                _mutex: mutex,
+                activate_event: Mutex::new(activate_event),
+                replace_event: Mutex::new(replace_event),
+                stop_event,
+                watcher: Mutex::new(None),
+            })
+        }
+        Err(code) if code == ERROR_ALREADY_EXISTS || code == ERROR_ACCESS_DENIED => {
+            if signal_activate {
+                // SAFETY: Permits the already-running instance to claim foreground focus.
+                unsafe {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                }
+                let _ = signal_named_event(SINGLE_INSTANCE_ACTIVATE_EVENT);
+            }
+            WinSingleInstanceOutcome::AlreadyRunning
+        }
+        Err(_) => {
+            // Unexpected OS failure creating mutex: allow app to run rather than blocking startup.
+            let dummy =
+                OwnedHandle::from_raw(unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) });
+            if let Some(m) = dummy {
+                WinSingleInstanceOutcome::Primary(WinSingleInstanceGuard {
+                    _mutex: m,
+                    activate_event: Mutex::new(None),
+                    replace_event: Mutex::new(None),
+                    stop_event: None,
+                    watcher: Mutex::new(None),
+                })
+            } else {
+                WinSingleInstanceOutcome::AlreadyRunning
+            }
+        }
+    }
+}
+
+pub fn bring_window_to_foreground(hwnd_raw: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: Valid top-level HWND owned by our tao window.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
     }
 }

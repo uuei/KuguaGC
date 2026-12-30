@@ -1613,3 +1613,87 @@ fn v2_0_config_defaults_and_invalid_bezier_rejected() {
     bad.bezier_easing = [f32::NAN, 0.5, 0.5, 1.0];
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn v2_2_3_bulk_system_temp_fast_cleanup_and_audit_aggregation() {
+    use kugua_domain::disk::build_cleanup_plan;
+    use kugua_domain::types::PlanAction;
+    use std::time::{Duration as StdDuration, SystemTime};
+
+    let tmp = TempDir::new().unwrap();
+    let fake_profile = tmp.path().join("user_home");
+    let fake_local = fake_profile.join("AppData").join("Local");
+    let fake_temp = fake_local.join("Temp");
+    let old_subdir = fake_temp.join("old_installer_dump");
+    std::fs::create_dir_all(&old_subdir).unwrap();
+
+    let old_5d = SystemTime::now() - StdDuration::from_secs(5 * 86_400);
+    let fresh_file = fake_temp.join("live_session.tmp");
+    std::fs::write(&fresh_file, b"active-session").unwrap();
+
+    // Seed 130 aged temp files (>100 bulk threshold) inside a nested subdir.
+    for i in 0..130 {
+        let f = old_subdir.join(format!("chunk_{i:03}.tmp"));
+        std::fs::write(&f, vec![b'x'; 2048]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(old_5d)
+            .unwrap();
+    }
+
+    let mut env_map = HashMap::new();
+    env_map.insert(
+        "USERPROFILE".to_string(),
+        fake_profile.to_string_lossy().into_owned(),
+    );
+    env_map.insert(
+        "LOCALAPPDATA".to_string(),
+        fake_local.to_string_lossy().into_owned(),
+    );
+    env_map.insert("TEMP".to_string(), fake_temp.to_string_lossy().into_owned());
+
+    let rule_pack = RulePack::builtin();
+    let validator = SafetyValidator::new(&rule_pack, env_map.clone());
+    let wl = WhitelistState::Healthy(KuguaGcConfig::default());
+    let hal = Arc::new(MockSystemHal::new(true));
+
+    let candidates =
+        scan_cleanup_candidates(&rule_pack, &[], &wl, &validator, hal.as_ref(), &env_map);
+    let temp_cand = candidates
+        .iter()
+        .find(|c| c.rule_id == "sys.windows.temp" && c.path == fake_temp)
+        .expect("expected bulk %TEMP% candidate");
+    assert_eq!(temp_cand.matched_files.len(), 130);
+
+    // Interactive bulk SystemTemp (>100 files) MUST route to fast PermanentDeleteFile with override!
+    let plan = build_cleanup_plan(std::slice::from_ref(temp_cand), false, false, false);
+    assert_eq!(plan.actions.len(), 130);
+    assert!(plan.actions.iter().all(|a| matches!(
+        a,
+        PlanAction::PermanentDeleteFile {
+            explicit_user_override: true,
+            ..
+        }
+    )));
+
+    let audit = AuditJournal::new(tmp.path().join("bulk_audit.jsonl"), 1024 * 1024);
+    let validated = validator.validate_plan(&plan, &wl, hal.as_ref()).unwrap();
+    assert_eq!(validated.approved_actions().len(), 130);
+    let report = execute_validated_plan(&validated, hal.as_ref(), &audit);
+
+    assert_eq!(report.succeeded, 130);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.total_bytes_reclaimed, 130 * 2048);
+    // Bulk report caps per-item JSON samples to keep WebView2 IPC payloads lightweight.
+    assert!(report.results.len() <= 60);
+    // Aggregated audit log writes 1 concise summary record instead of 130 fsyncs.
+    let logs = audit.read_recent(50).unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].bytes_reclaimed, 130 * 2048);
+    // Fresh file & %TEMP% root MUST survive, while emptied nested subdir is pruned!
+    assert!(fake_temp.exists());
+    assert!(fresh_file.exists());
+    assert!(!old_subdir.exists());
+}

@@ -151,7 +151,7 @@ export function SettingsPage() {
                   options={[
                     { value: 'dark', label: isZh ? '深色碳素' : 'Obsidian' },
                     { value: 'light', label: isZh ? '浅色纸感' : 'Paper' },
-                    { value: 'jade', label: isZh ? '翡翠动效' : 'Jade' },
+                    { value: 'jade', label: isZh ? '翡翠' : 'Jade' },
                   ]}
                 />
               </div>
@@ -312,7 +312,7 @@ export function SettingsPage() {
                     {config.theme === 'jade' ? (
                       <LiveDotEasingCard
                         value={bezier}
-                        title={isZh ? 'Easing 实时缓动曲线' : 'Easing'}
+                        title={isZh ? '动效缓动曲线' : 'Motion Easing'}
                         onChange={(next) => void patchConfig((c) => ({ ...c, bezier_easing: next }), true)}
                       />
                     ) : (
@@ -345,7 +345,7 @@ export function SettingsPage() {
               />
               <div>
                 <div className="text-[15px] font-semibold text-[var(--ink-1)]">
-                  KuguaGC <span className="font-mono text-[12.5px] text-[var(--ink-3)]">v{status?.version ?? '2.2.2'}</span>
+                  KuguaGC <span className="font-mono text-[12.5px] text-[var(--ink-3)]">v{status?.version ?? '2.2.3'}</span>
                 </div>
                 <div className="text-[11.5px] text-[var(--ink-3)]">
                   by {status?.author ?? 'uuei'} · Rust Zero-Unsafe Core
@@ -467,8 +467,8 @@ export function SettingsPage() {
                               ? `检测更新失败：${updateState.message}`
                               : `Update check failed: ${updateState.message}`
                             : isZh
-                              ? `当前为 v${status?.version ?? '2.2.2'} · 支持系统代理自动识别、SHA-256 校验与静默安装`
-                              : `On v${status?.version ?? '2.2.2'} · Proxy-aware SHA-256 auto-updater ready`}
+                              ? `当前为 v${status?.version ?? '2.2.3'} · 支持系统代理自动识别、SHA-256 校验与静默安装`
+                              : `On v${status?.version ?? '2.2.3'} · Proxy-aware SHA-256 auto-updater ready`}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-2">

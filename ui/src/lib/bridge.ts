@@ -122,14 +122,18 @@ export function onBridgeEvent<K extends keyof BridgeEventMap>(
   };
 }
 
-export async function rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+export async function rpc<T>(
+  method: string,
+  params: Record<string, unknown> = {},
+  timeoutMs = 120_000,
+): Promise<T> {
   const id = nextRpcId++;
   if (isWebViewIpc()) {
     return new Promise<T>((resolve, reject) => {
       const timer = window.setTimeout(() => {
         pending.delete(id);
         reject(new Error(`IPC timeout waiting for ${method}`));
-      }, 120_000);
+      }, timeoutMs);
       pending.set(id, {
         resolve: (v) => resolve(v as T),
         reject,
@@ -183,7 +187,7 @@ export const backend = {
     candidates: CleanupCandidate[],
     dry_run: boolean,
     permanent_override = false,
-  ) => rpc<ExecutionReport>('execute_cleanup', { candidates, dry_run, permanent_override }),
+  ) => rpc<ExecutionReport>('execute_cleanup', { candidates, dry_run, permanent_override }, 600_000),
   runStorageSense: (handler_id: string, display_name: string) =>
     rpc<ExecutionReport>('run_storage_sense', { handler_id, display_name }),
   startTreemapScan: (root: string, intensity: ScanIntensity) =>

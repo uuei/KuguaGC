@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <?ifndef Version ?>
-    <?define Version = "2.2.2" ?>
+    <?define Version = "2.2.3" ?>
   <?endif?>
   <Package Name="KuguaGC"
            Manufacturer="uuei"

@@ -252,6 +252,7 @@ pub struct GuiController {
     bg_stop: Arc<AtomicBool>,
     bg_wake: Arc<(Mutex<bool>, Condvar)>,
     bg_handle: Mutex<Option<JoinHandle<()>>>,
+    last_cleanup_candidates: Mutex<std::collections::HashMap<String, CleanupCandidate>>,
 }
 
 impl GuiController {
@@ -306,6 +307,7 @@ impl GuiController {
             bg_stop,
             bg_wake,
             bg_handle: Mutex::new(bg_handle),
+            last_cleanup_candidates: Mutex::new(std::collections::HashMap::new()),
         });
 
         if initial_cfg.check_updates_on_startup {
@@ -542,7 +544,16 @@ impl GuiController {
                 Ok(json!({ "started": true }))
             }
             "execute_cleanup" => {
-                let candidates: Vec<CleanupCandidate> = parse_field(&params, "candidates")?;
+                let mut candidates: Vec<CleanupCandidate> = parse_field(&params, "candidates")?;
+                if let Ok(cache) = self.last_cleanup_candidates.lock() {
+                    for cand in &mut candidates {
+                        if cand.matched_files.is_empty() {
+                            if let Some(full) = cache.get(&cand.id) {
+                                cand.matched_files = full.matched_files.clone();
+                            }
+                        }
+                    }
+                }
                 let dry_run = params
                     .get("dry_run")
                     .and_then(Value::as_bool)
@@ -879,10 +890,34 @@ impl GuiController {
                 if let Ok(mut active) = ctrl.active_scan_kind.lock() {
                     *active = "idle".to_string();
                 }
+                if let Ok(mut cache) = ctrl.last_cleanup_candidates.lock() {
+                    cache.clear();
+                    for c in &candidates {
+                        cache.insert(c.id.clone(), c.clone());
+                    }
+                }
+                let ui_candidates: Vec<Value> = candidates
+                    .iter()
+                    .map(|c| {
+                        let count = c.matched_files.len();
+                        let mut compact = c.clone();
+                        if count > 20 {
+                            compact.matched_files.clear();
+                        }
+                        let mut val = serde_json::to_value(&compact).unwrap_or(Value::Null);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "matched_file_count".to_string(),
+                                Value::from(if count > 0 { count } else { 1 }),
+                            );
+                        }
+                        val
+                    })
+                    .collect();
                 ctrl.emit_event(
                     "cleanup_scanned",
                     json!({
-                        "candidates": candidates,
+                        "candidates": ui_candidates,
                         "wsl_vhdx": wsl_vhdx,
                         "storage_sense": storage_sense,
                         "cancelled": ctrl.scan_control.is_cancelled(),

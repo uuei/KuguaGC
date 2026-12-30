@@ -87,14 +87,27 @@ fn main() {
         .try_init();
 
     let result = std::panic::catch_unwind(|| -> anyhow::Result<()> {
+        let args: Vec<String> = std::env::args().collect();
+        let start_minimized = args.iter().any(|a| a == "--minimized");
+        let replace_existing = args.iter().any(|a| a == "--replace-existing");
+
+        let instance_guard =
+            match kugua_sys::acquire_single_instance(replace_existing, !start_minimized) {
+                kugua_sys::SingleInstanceOutcome::Primary(guard) => guard,
+                kugua_sys::SingleInstanceOutcome::AlreadyRunning => {
+                    tracing::info!(
+                        "Another KuguaGC instance is already running; activated existing window."
+                    );
+                    return Ok(());
+                }
+            };
+
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
         let paths = AppPaths::resolve(exe_dir.as_deref(), false);
         let backend = BackendBridge::connect_or_portable(paths);
 
-        let args: Vec<String> = std::env::args().collect();
-        let start_minimized = args.iter().any(|a| a == "--minimized");
         let preview_port = args
             .windows(2)
             .find(|w| w[0] == "--port")
@@ -106,7 +119,7 @@ fn main() {
             })
             .unwrap_or(4173);
 
-        run_app(backend, start_minimized, preview_port)
+        run_app(backend, start_minimized, preview_port, instance_guard)
     });
 
     match result {
