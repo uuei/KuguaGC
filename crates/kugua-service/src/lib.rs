@@ -1047,19 +1047,60 @@ impl GovernorRuntime {
         progress: Option<&Arc<Mutex<ScanProgress>>>,
         control: &ScanControl,
     ) -> IpcResult {
+        self.scan_treemap_with_control_detailed(root, progress, control)
+            .0
+    }
+
+    /// Runs controllable treemap scan and returns `(result, engine_tag)` where `engine_tag` is
+    /// `"ntfs_mft"`, `"parallel_fs"`, or `"quiet_fs"`.
+    pub fn scan_treemap_with_control_detailed(
+        &self,
+        root: &std::path::Path,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> (IpcResult, &'static str) {
         if let Err(v) = SafetyValidator::validate_path_syntax(root) {
-            return err_res("INVALID_PATH", v.to_string());
+            return (err_res("INVALID_PATH", v.to_string()), "error");
         }
-        let _io_guard = (control.intensity() == kugua_domain::types::ScanIntensity::Quiet)
+        let intensity = control.intensity();
+        let _io_guard = (intensity == kugua_domain::types::ScanIntensity::Quiet)
             .then(kugua_sys::BackgroundIoGuard::enter);
+        if let Some(mtx) = progress {
+            if let Ok(mut p) = mtx.lock() {
+                p.phase = "treemap".to_string();
+                p.current_path = root.to_string_lossy().into_owned();
+                p.current_label_zh = "正在尝试直读 NTFS $MFT 主文件表…".to_string();
+                p.current_label_en = "Reading NTFS $MFT master file table…".to_string();
+                p.completed_rules = 15;
+                p.total_rules = 100;
+                p.intensity = intensity;
+            }
+        }
         if let Ok(Some(mft_tree)) = self
             .hal
             .scan_volume_mft_cancellable(root, Some(control.cancel.as_ref()))
         {
-            return IpcResult::DiskTreemap(mft_tree);
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.current_label_zh = "NTFS $MFT 极速分析完成".to_string();
+                    p.current_label_en = "NTFS $MFT analysis complete".to_string();
+                    p.completed_rules = 100;
+                    p.total_rules = 100;
+                    p.files_scanned = mft_tree.file_count;
+                    p.bytes_found = mft_tree.size_bytes;
+                    p.candidates_found = mft_tree.children.len();
+                    p.cancelled = control.is_cancelled();
+                }
+            }
+            return (IpcResult::DiskTreemap(mft_tree), "ntfs_mft");
         }
         let tree = scan_directory_treemap_with_control(root, 4, 64, progress, Some(control));
-        IpcResult::DiskTreemap(tree)
+        let engine = if intensity == kugua_domain::types::ScanIntensity::Quiet {
+            "quiet_fs"
+        } else {
+            "parallel_fs"
+        };
+        (IpcResult::DiskTreemap(tree), engine)
     }
 
     /// Runs controllable, throttled, pausable, instantaneously cancellable BLAKE3 duplicate scan.
@@ -1524,24 +1565,58 @@ impl InteractiveDiskExecutor {
         progress: Option<&Arc<Mutex<ScanProgress>>>,
         control: &ScanControl,
     ) -> IpcResult {
+        self.scan_treemap_with_control_detailed(root, progress, control)
+            .0
+    }
+
+    pub fn scan_treemap_with_control_detailed(
+        &self,
+        root: &std::path::Path,
+        progress: Option<&Arc<Mutex<ScanProgress>>>,
+        control: &ScanControl,
+    ) -> (IpcResult, &'static str) {
         if let Err(v) = SafetyValidator::validate_path_syntax(root) {
-            return err_res("INVALID_PATH", v.to_string());
+            return (err_res("INVALID_PATH", v.to_string()), "error");
         }
-        let _io_guard = (control.intensity() == kugua_domain::types::ScanIntensity::Quiet)
+        let intensity = control.intensity();
+        let _io_guard = (intensity == kugua_domain::types::ScanIntensity::Quiet)
             .then(kugua_sys::BackgroundIoGuard::enter);
+        if let Some(mtx) = progress {
+            if let Ok(mut p) = mtx.lock() {
+                p.phase = "treemap".to_string();
+                p.current_path = root.to_string_lossy().into_owned();
+                p.current_label_zh = "正在尝试直读 NTFS $MFT 主文件表…".to_string();
+                p.current_label_en = "Reading NTFS $MFT master file table…".to_string();
+                p.completed_rules = 15;
+                p.total_rules = 100;
+                p.intensity = intensity;
+            }
+        }
         if let Ok(Some(mft_tree)) = self
             .hal
             .scan_volume_mft_cancellable(root, Some(control.cancel.as_ref()))
         {
-            return IpcResult::DiskTreemap(mft_tree);
+            if let Some(mtx) = progress {
+                if let Ok(mut p) = mtx.lock() {
+                    p.current_label_zh = "NTFS $MFT 极速分析完成".to_string();
+                    p.current_label_en = "NTFS $MFT analysis complete".to_string();
+                    p.completed_rules = 100;
+                    p.total_rules = 100;
+                    p.files_scanned = mft_tree.file_count;
+                    p.bytes_found = mft_tree.size_bytes;
+                    p.candidates_found = mft_tree.children.len();
+                    p.cancelled = control.is_cancelled();
+                }
+            }
+            return (IpcResult::DiskTreemap(mft_tree), "ntfs_mft");
         }
-        IpcResult::DiskTreemap(scan_directory_treemap_with_control(
-            root,
-            4,
-            64,
-            progress,
-            Some(control),
-        ))
+        let tree = scan_directory_treemap_with_control(root, 4, 64, progress, Some(control));
+        let engine = if intensity == kugua_domain::types::ScanIntensity::Quiet {
+            "quiet_fs"
+        } else {
+            "parallel_fs"
+        };
+        (IpcResult::DiskTreemap(tree), engine)
     }
 
     pub fn find_duplicates(&self, root: &std::path::Path, min_bytes: u64) -> IpcResult {

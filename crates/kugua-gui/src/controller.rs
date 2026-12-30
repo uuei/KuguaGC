@@ -13,7 +13,9 @@
 
 use chrono::Utc;
 use kugua_domain::config::{AppPaths, KuguaGcConfig, UiPreferences};
-use kugua_domain::disk::{build_cleanup_plan, ScanControl, ScanProgress};
+use kugua_domain::disk::{
+    build_cleanup_plan, CachedTreemapSnapshot, ScanControl, ScanProgress, TreemapCacheStore,
+};
 use kugua_domain::types::{
     CleanupCandidate, ExecutionPlan, MemoryTrimMode, PlanAction, ProcessIdentity, RiskLevel,
     ScanIntensity, ShadowProcessFinding,
@@ -46,10 +48,12 @@ pub enum BackendBridge {
         client: IpcClient,
         local_disk: Box<InteractiveDiskExecutor>,
         ui_prefs_path: PathBuf,
+        treemap_cache_path: PathBuf,
     },
     PortableLocal {
         runtime: Arc<GovernorRuntime>,
         ui_prefs_path: PathBuf,
+        treemap_cache_path: PathBuf,
     },
 }
 
@@ -57,6 +61,7 @@ impl BackendBridge {
     pub fn connect_or_portable(paths: AppPaths) -> Self {
         let hal = kugua_sys::default_system_hal();
         let ui_prefs_path = paths.ui_prefs_file();
+        let treemap_cache_path = paths.treemap_cache_file();
         let client = IpcClient::default_pipe();
         if matches!(client.send(IpcCommand::Ping), Ok(IpcResult::Pong { .. })) {
             tracing::info!("Connected to privileged KuguaGCService via Named Pipe IPC.");
@@ -65,12 +70,14 @@ impl BackendBridge {
                 client,
                 local_disk,
                 ui_prefs_path,
+                treemap_cache_path,
             };
         }
         let runtime = Arc::new(GovernorRuntime::new(hal, paths, false));
         Self::PortableLocal {
             runtime,
             ui_prefs_path,
+            treemap_cache_path,
         }
     }
 
@@ -83,6 +90,17 @@ impl BackendBridge {
             Self::ServiceIpc { ui_prefs_path, .. } | Self::PortableLocal { ui_prefs_path, .. } => {
                 ui_prefs_path
             }
+        }
+    }
+
+    pub fn treemap_cache_path(&self) -> &std::path::Path {
+        match self {
+            Self::ServiceIpc {
+                treemap_cache_path, ..
+            }
+            | Self::PortableLocal {
+                treemap_cache_path, ..
+            } => treemap_cache_path,
         }
     }
 
@@ -104,18 +122,18 @@ impl BackendBridge {
         }
     }
 
-    pub fn scan_treemap_with_control(
+    pub fn scan_treemap_with_control_detailed(
         &self,
         root: &std::path::Path,
         progress: &Arc<Mutex<ScanProgress>>,
         control: &ScanControl,
-    ) -> IpcResult {
+    ) -> (IpcResult, &'static str) {
         match self {
             Self::ServiceIpc { local_disk, .. } => {
-                local_disk.scan_treemap_with_control(root, Some(progress), control)
+                local_disk.scan_treemap_with_control_detailed(root, Some(progress), control)
             }
             Self::PortableLocal { runtime, .. } => {
-                runtime.scan_treemap_with_control(root, Some(progress), control)
+                runtime.scan_treemap_with_control_detailed(root, Some(progress), control)
             }
         }
     }
@@ -253,6 +271,7 @@ pub struct GuiController {
     bg_wake: Arc<(Mutex<bool>, Condvar)>,
     bg_handle: Mutex<Option<JoinHandle<()>>>,
     last_cleanup_candidates: Mutex<std::collections::HashMap<String, CleanupCandidate>>,
+    treemap_cache: Mutex<TreemapCacheStore>,
 }
 
 impl GuiController {
@@ -265,6 +284,7 @@ impl GuiController {
         if let Some(prefs) = UiPreferences::load_optional(backend.ui_prefs_path()) {
             prefs.apply_to(&mut initial_cfg);
         }
+        let initial_treemap_cache = TreemapCacheStore::load_optional(backend.treemap_cache_path());
         let bg_stop = Arc::new(AtomicBool::new(false));
         let bg_wake = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -308,6 +328,7 @@ impl GuiController {
             bg_wake,
             bg_handle: Mutex::new(bg_handle),
             last_cleanup_candidates: Mutex::new(std::collections::HashMap::new()),
+            treemap_cache: Mutex::new(initial_treemap_cache),
         });
 
         if initial_cfg.check_updates_on_startup {
@@ -637,7 +658,33 @@ impl GuiController {
                     actions,
                 };
                 match self.backend.dispatch(IpcCommand::ExecutePlan(plan)) {
-                    IpcResult::Execution(rep) => to_json(rep),
+                    IpcResult::Execution(rep) => {
+                        if rep.succeeded > 0 {
+                            let deleted: Vec<PathBuf> = rep
+                                .results
+                                .iter()
+                                .filter(|r| r.success)
+                                .map(|r| PathBuf::from(&r.target))
+                                .collect();
+                            let updated_snapshots =
+                                self.treemap_cache.lock().ok().and_then(|mut cache| {
+                                    if cache.prune_deleted_paths(&deleted) {
+                                        let _ =
+                                            cache.save_atomic(self.backend.treemap_cache_path());
+                                        Some(cache.entries.clone())
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(snapshots) = updated_snapshots {
+                                self.emit_event(
+                                    "treemap_cache_updated",
+                                    json!({ "snapshots": snapshots }),
+                                );
+                            }
+                        }
+                        to_json(rep)
+                    }
                     other => unexpected_ipc(other),
                 }
             }
@@ -765,6 +812,12 @@ impl GuiController {
             .lock()
             .map(|u| u.clone())
             .unwrap_or_else(|_| json!({ "state": "idle" }));
+        let (treemap_snapshot, treemap_snapshots) = self
+            .treemap_cache
+            .lock()
+            .map(|c| (c.latest().cloned(), c.entries.clone()))
+            .unwrap_or_else(|_| (None, Vec::new()));
+        let is_elevated = kugua_sys::is_current_process_elevated();
 
         Ok(json!({
             "status": status,
@@ -776,7 +829,10 @@ impl GuiController {
             "scan_progress": scan_progress,
             "active_scan_kind": active_scan_kind,
             "is_service_ipc": self.backend.is_service_ipc(),
-            "is_elevated": kugua_sys::is_current_process_elevated(),
+            "is_elevated": is_elevated,
+            "mft_available": is_elevated,
+            "treemap_snapshot": treemap_snapshot,
+            "treemap_snapshots": treemap_snapshots,
             "update_state": update_state,
         }))
     }
@@ -941,11 +997,13 @@ impl GuiController {
         std::thread::Builder::new()
             .name("kugua-scan-treemap".to_string())
             .spawn(move || {
-                let res = ctrl.backend.scan_treemap_with_control(
+                let started = Instant::now();
+                let (res, engine) = ctrl.backend.scan_treemap_with_control_detailed(
                     &root,
                     &ctrl.scan_progress,
                     &ctrl.scan_control,
                 );
+                let elapsed_ms = started.elapsed().as_millis() as u64;
                 done.store(true, Ordering::Relaxed);
                 if let Some(h) = emitter {
                     let _ = h.join();
@@ -954,11 +1012,38 @@ impl GuiController {
                     *active = "idle".to_string();
                 }
                 if let IpcResult::DiskTreemap(tree) = res {
+                    let cancelled = ctrl.scan_control.is_cancelled();
+                    let snapshot = CachedTreemapSnapshot {
+                        root: root.to_string_lossy().into_owned(),
+                        scanned_at: Utc::now(),
+                        elapsed_ms,
+                        engine: engine.to_string(),
+                        cancelled,
+                        tree: tree.clone(),
+                    };
+                    let snapshots = if !cancelled || tree.file_count > 0 || tree.size_bytes > 0 {
+                        if let Ok(mut cache) = ctrl.treemap_cache.lock() {
+                            cache.upsert(snapshot.clone());
+                            if let Err(err) = cache.save_atomic(ctrl.backend.treemap_cache_path()) {
+                                tracing::warn!("Failed to persist treemap cache: {err}");
+                            }
+                            cache.entries.clone()
+                        } else {
+                            vec![snapshot.clone()]
+                        }
+                    } else {
+                        ctrl.treemap_cache
+                            .lock()
+                            .map(|c| c.entries.clone())
+                            .unwrap_or_default()
+                    };
                     ctrl.emit_event(
                         "treemap_scanned",
                         json!({
                             "tree": tree,
-                            "cancelled": ctrl.scan_control.is_cancelled(),
+                            "cancelled": cancelled,
+                            "snapshot": snapshot,
+                            "snapshots": snapshots,
                         }),
                     );
                 }

@@ -1,13 +1,16 @@
 import {
   ChevronRight,
+  Clock,
   Database,
   FolderOpen,
   HardDrive,
   Lock,
+  RefreshCw,
   Search,
   Shield,
   Trash2,
   Upload,
+  Zap,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { SegmentedTabs } from '../components/motion/SegmentedTabs';
@@ -16,7 +19,12 @@ import { ActionButton } from '../components/ui/ActionButton';
 import { backend, formatBytes } from '../lib/bridge';
 import { cn } from '../lib/cn';
 import { useKuguaStore } from '../stores/useKuguaStore';
-import type { DiskTreemapNode, FileLockHolder, ScanIntensity } from '../types/api';
+import type {
+  CachedTreemapSnapshot,
+  DiskTreemapNode,
+  FileLockHolder,
+  ScanIntensity,
+} from '../types/api';
 
 type DockTab = 'dedup' | 'locks' | 'sqlite';
 
@@ -42,19 +50,58 @@ function isProtectedOsPath(path: string): boolean {
   );
 }
 
+function normalizeRootKey(root: string): string {
+  const trimmed = root.trim().replace(/\//g, '\\').toLowerCase();
+  if (trimmed.length === 2 && trimmed[1] === ':') return `${trimmed}\\`;
+  if (trimmed.length === 3 && trimmed[1] === ':' && trimmed[2] === '\\') return trimmed;
+  const noTrail = trimmed.replace(/\\+$/, '');
+  if (!noTrail) return '/';
+  if (noTrail.length === 2 && noTrail[1] === ':') return `${noTrail}\\`;
+  return noTrail;
+}
+
+function formatDurationMs(ms: number): string {
+  if (ms < 1000) return `${Math.max(1, Math.round(ms))}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+function formatRelativeAge(iso: string, isZh: boolean): string {
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return isZh ? '刚刚' : 'just now';
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return isZh ? `${mins} 分钟前` : `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return isZh ? `${hrs} 小时前` : `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return isZh ? `${days} 天前` : `${days}d ago`;
+}
+
+function engineDisplayName(engine: string, isZh: boolean): string {
+  if (engine === 'ntfs_mft') return 'NTFS $MFT';
+  if (engine === 'parallel_fs') return isZh ? '多线程并行' : 'Parallel Scan';
+  return isZh ? '低扰静音' : 'Quiet Scan';
+}
+
 export function DiskMapPage() {
   const config = useKuguaStore((s) => s.config);
   const drives = useKuguaStore((s) => s.drives);
   const treemap = useKuguaStore((s) => s.treemap);
+  const treemapSnapshot = useKuguaStore((s) => s.treemapSnapshot);
+  const treemapSnapshots = useKuguaStore((s) => s.treemapSnapshots);
+  const mftAvailable = useKuguaStore((s) => s.mftAvailable);
   const duplicates = useKuguaStore((s) => s.duplicates);
   const activeScanKind = useKuguaStore((s) => s.activeScanKind);
   const scanProgress = useKuguaStore((s) => s.scanProgress);
 
   const startTreemapScan = useKuguaStore((s) => s.startTreemapScan);
+  const selectCachedTreemap = useKuguaStore((s) => s.selectCachedTreemap);
   const startDuplicateScan = useKuguaStore((s) => s.startDuplicateScan);
   const recyclePaths = useKuguaStore((s) => s.recyclePaths);
   const scanControl = useKuguaStore((s) => s.scanControl);
   const pickFolder = useKuguaStore((s) => s.pickFolder);
+  const relaunchElevated = useKuguaStore((s) => s.relaunchElevated);
   const showToast = useKuguaStore((s) => s.showToast);
 
   const [drillStack, setDrillStack] = useState<DiskTreemapNode[]>([]);
@@ -80,9 +127,24 @@ export function DiskMapPage() {
   const totalNodeBytes = Math.max(1, currentNode?.size_bytes ?? 1);
   const breadcrumbs = useMemo(() => (treemap ? [treemap, ...drillStack] : []), [treemap, drillStack]);
 
+  const snapshotByRoot = useMemo(() => {
+    const map = new Map<string, CachedTreemapSnapshot>();
+    for (const snap of treemapSnapshots) {
+      map.set(normalizeRootKey(snap.root), snap);
+    }
+    return map;
+  }, [treemapSnapshots]);
+
+  const activeRootKey = treemapSnapshot ? normalizeRootKey(treemapSnapshot.root) : null;
+
   const handleAnalyzeRoot = async (root: string) => {
     setDrillStack([]);
     await startTreemapScan(root, intensity);
+  };
+
+  const handleSelectSnapshot = (snap: CachedTreemapSnapshot) => {
+    setDrillStack([]);
+    selectCachedTreemap(snap);
   };
 
   const handleBrowseCustom = async () => {
@@ -104,27 +166,50 @@ export function DiskMapPage() {
           </h1>
           <p className="mt-0.5 text-[12px] text-[var(--ink-3)]">
             {isZh
-              ? '可控限速扫描 · 可下钻空间矩阵 · BLAKE3 去重、文件占用雷达与 SQLite 压缩'
-              : 'Throttled space scan · Drillable matrix · BLAKE3 dedup, lock radar & SQLite vacuum'}
+              ? '本地快照秒开 · 可控并行扫描 · BLAKE3 去重、文件占用雷达与 SQLite 压缩'
+              : 'Instant cached snapshots · Parallel throttled scan · BLAKE3 dedup, locks & SQLite vacuum'}
           </p>
         </div>
 
-        <span className="qc-badge qc-badge-ok">
-          <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
-          {isZh ? 'NTFS $MFT 引擎就绪' : 'NTFS $MFT Ready'}
-        </span>
+        {mftAvailable ? (
+          <span className="qc-badge qc-badge-ok">
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
+            {isZh ? 'NTFS $MFT 秒扫引擎已就绪' : 'NTFS $MFT Engine Ready'}
+          </span>
+        ) : (
+          <button
+            type="button"
+            onClick={() => void relaunchElevated()}
+            title={
+              isZh
+                ? '以管理员权限重启以直读 NTFS $MFT 主文件表（整盘 3～6 秒）'
+                : 'Relaunch as Administrator for direct 3-6s NTFS $MFT volume scanning'
+            }
+            className="qc-badge qc-badge-warn cursor-pointer transition-opacity hover:opacity-90"
+          >
+            <Zap className="h-3 w-3" />
+            {isZh ? '标准并行引擎 · 点此提权开启 $MFT 秒扫' : 'Standard Engine · Elevate for $MFT Turbo'}
+          </button>
+        )}
       </div>
 
       {/* Unified 3-Col Drive Strip */}
       <section className="qc-panel grid grid-cols-1 divide-y divide-[var(--line)] overflow-hidden md:grid-cols-3 md:divide-x md:divide-y-0">
         {drives.slice(0, 2).map((drv, idx) => {
           const usedPct = drv.total_bytes > 0 ? Math.round((drv.used_bytes / drv.total_bytes) * 100) : 0;
+          const cached = snapshotByRoot.get(normalizeRootKey(drv.root));
+          const isCurrent = activeRootKey !== null && activeRootKey === normalizeRootKey(drv.root);
           return (
             <div key={drv.root} className="flex flex-col justify-between gap-3 p-4">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-[var(--ink-1)]">
                   <HardDrive className="h-3.5 w-3.5 shrink-0 text-[var(--ink-3)]" />
                   <span className="truncate">{drv.root}</span>
+                  {cached && (
+                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-normal text-[var(--ink-3)]">
+                      {formatRelativeAge(cached.scanned_at, isZh)} · {formatDurationMs(cached.elapsed_ms)}
+                    </span>
+                  )}
                 </span>
                 <span className="tabular-nums font-mono text-[11px] text-[var(--ink-3)]">
                   {usedPct}% · {drv.file_system}
@@ -136,20 +221,42 @@ export function DiskMapPage() {
                   <span className="tabular-nums font-mono text-[13px] font-semibold text-[var(--ink-1)]">
                     {formatBytes(drv.used_bytes)} <span className="text-[var(--ink-3)]">/ {formatBytes(drv.total_bytes)}</span>
                   </span>
-                  <ActionButton
-                    variant={idx === 0 ? 'stark' : 'subtle'}
-                    size="xs"
-                    onClick={() => void handleAnalyzeRoot(drv.root)}
-                  >
-                    {idx === 0 ? (isZh ? '一键分析' : 'Analyze') : isZh ? '扫描' : 'Scan'}
-                  </ActionButton>
+                  <div className="flex items-center gap-1.5">
+                    {cached && !isCurrent && (
+                      <ActionButton
+                        variant="subtle"
+                        size="xs"
+                        onClick={() => handleSelectSnapshot(cached)}
+                      >
+                        {isZh ? '秒开' : 'Open'}
+                      </ActionButton>
+                    )}
+                    <ActionButton
+                      variant={idx === 0 && !cached ? 'stark' : 'subtle'}
+                      size="xs"
+                      icon={cached ? <RefreshCw className="h-3 w-3" /> : undefined}
+                      onClick={() => void handleAnalyzeRoot(drv.root)}
+                    >
+                      {cached
+                        ? isZh
+                          ? '刷新'
+                          : 'Rescan'
+                        : idx === 0
+                          ? isZh
+                            ? '一键分析'
+                            : 'Analyze'
+                          : isZh
+                            ? '扫描'
+                            : 'Scan'}
+                    </ActionButton>
+                  </div>
                 </div>
                 <div className="h-[4px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
                   <div
                     className="h-full rounded-full"
                     style={{
                       width: `${usedPct}%`,
-                      background: idx === 0 ? 'var(--accent)' : 'var(--bar-muted-hi)',
+                      background: isCurrent || idx === 0 ? 'var(--accent)' : 'var(--bar-muted-hi)',
                     }}
                   />
                 </div>
@@ -196,10 +303,53 @@ export function DiskMapPage() {
       {/* Middle Split: Treemap Matrix + Top 5 Directories */}
       <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
         <section className="qc-panel p-4 lg:col-span-7">
+          {treemapSnapshot && (
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--ink-3)]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--ink-2)]">
+                  <Clock className="h-3 w-3 text-[var(--accent-bright)]" />
+                  {isZh ? '上次扫描' : 'Cached'} {formatRelativeAge(treemapSnapshot.scanned_at, isZh)} ·{' '}
+                  {engineDisplayName(treemapSnapshot.engine, isZh)} ({formatDurationMs(treemapSnapshot.elapsed_ms)})
+                </span>
+                {treemapSnapshots.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    {treemapSnapshots.slice(0, 4).map((snap) => {
+                      const active = normalizeRootKey(snap.root) === activeRootKey;
+                      return (
+                        <button
+                          key={snap.root}
+                          type="button"
+                          onClick={() => handleSelectSnapshot(snap)}
+                          className={cn(
+                            'cursor-pointer rounded-[5px] border px-1.5 py-0.5 font-mono text-[10px] transition-colors',
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-bright)]'
+                              : 'border-[var(--line)] bg-[var(--bg-code)] text-[var(--ink-3)] hover:text-[var(--ink-1)]',
+                          )}
+                        >
+                          {snap.tree.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={() => void handleAnalyzeRoot(treemapSnapshot.root)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--ink-2)] transition-colors hover:border-[var(--accent)] hover:text-[var(--ink-1)] disabled:opacity-50"
+              >
+                <RefreshCw className={cn('h-3 w-3', scanning && 'animate-spin')} />
+                {isZh ? '重新扫描' : 'Rescan'}
+              </button>
+            </div>
+          )}
+
           <div className="mb-3 flex flex-wrap items-center gap-1 rounded-[7px] border border-[var(--line)] bg-[var(--bg-code)] px-3 py-1.5 font-mono text-[11.5px]">
             {breadcrumbs.length === 0 ? (
               <span className="text-[var(--ink-3)]">
-                {isZh ? '点击上方磁盘「一键分析」或浏览文件夹生成空间分布矩阵' : 'Click Analyze above to build space matrix'}
+                {isZh ? '点击上方磁盘「一键分析」或浏览文件夹生成空间分布矩阵（扫描后自动缓存秒开）' : 'Click Analyze above to build space matrix (auto-cached for instant reopen)'}
               </span>
             ) : (
               breadcrumbs.map((node, idx) => (

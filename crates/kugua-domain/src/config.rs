@@ -514,6 +514,22 @@ impl AppPaths {
         self.data_dir.join("ui-prefs.json")
     }
 
+    /// Persistent per-user Disk Map treemap snapshot cache (`%LOCALAPPDATA%\KuguaGC\treemap-cache.json`
+    /// or next to portable exe) so reopening Disk Map renders instantly instead of rescanning from zero.
+    pub fn treemap_cache_file(&self) -> PathBuf {
+        if self.is_portable {
+            return self.data_dir.join("treemap-cache.json");
+        }
+        if let Some(local) =
+            std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+        {
+            return PathBuf::from(local)
+                .join("KuguaGC")
+                .join("treemap-cache.json");
+        }
+        self.data_dir.join("treemap-cache.json")
+    }
+
     /// Always-writable per-user WebView2 user data directory (`%LOCALAPPDATA%\KuguaGC\WebView2` or
     /// `WebView2-Admin` when elevated). Prevents WebView2 from attempting to write inside read-only
     /// `C:\Program Files\KuguaGC\` (`E_ACCESSDENIED`) and prevents integrity-level collisions

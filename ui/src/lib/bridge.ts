@@ -1,6 +1,7 @@
 import type {
   AuditRecord,
   BootstrapPayload,
+  CachedTreemapSnapshot,
   CleanupCandidate,
   DiskTreemapNode,
   DriveInfo,
@@ -39,7 +40,15 @@ export type BridgeEventMap = {
     storage_sense: StorageSenseItem[];
     cancelled: boolean;
   };
-  treemap_scanned: { tree: DiskTreemapNode; cancelled: boolean };
+  treemap_scanned: {
+    tree: DiskTreemapNode;
+    cancelled: boolean;
+    snapshot?: CachedTreemapSnapshot;
+    snapshots?: CachedTreemapSnapshot[];
+  };
+  treemap_cache_updated: {
+    snapshots: CachedTreemapSnapshot[];
+  };
   duplicates_found: { groups: DuplicateGroup[]; cancelled: boolean };
   update_state: UpdateStatePayload;
   navigate: { tab: string };

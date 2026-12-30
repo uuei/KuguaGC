@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { backend, formatBytes, onBridgeEvent } from '../lib/bridge';
 import type {
   AuditRecord,
+  CachedTreemapSnapshot,
   CleanupCandidate,
   DiskTreemapNode,
   DriveInfo,
@@ -80,12 +81,15 @@ interface KuguaState {
   auditLogs: AuditRecord[];
   isServiceIpc: boolean;
   isElevated: boolean;
+  mftAvailable: boolean;
 
   trimHistory: MemoryTrimReport[];
   candidates: CleanupCandidate[];
   wslVhdx: WslVhdxInfo[];
   storageSense: StorageSenseItem[];
   treemap: DiskTreemapNode | null;
+  treemapSnapshot: CachedTreemapSnapshot | null;
+  treemapSnapshots: CachedTreemapSnapshot[];
   duplicates: DuplicateGroup[];
 
   activeScanKind: 'idle' | 'cleanup' | 'treemap' | 'dedup';
@@ -131,6 +135,7 @@ interface KuguaState {
   ) => Promise<ExecutionReport | null>;
   runStorageSense: (item: StorageSenseItem) => Promise<void>;
   startTreemapScan: (root: string, intensity?: ScanIntensity) => Promise<void>;
+  selectCachedTreemap: (snapshot: CachedTreemapSnapshot) => void;
   startDuplicateScan: (root: string, minBytes: number, intensity?: ScanIntensity) => Promise<void>;
   recyclePaths: (paths: string[], ruleId: string) => Promise<ExecutionReport | null>;
   scanControl: (
@@ -174,12 +179,15 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
   auditLogs: [],
   isServiceIpc: false,
   isElevated: false,
+  mftAvailable: false,
 
   trimHistory: [],
   candidates: [],
   wslVhdx: [],
   storageSense: [],
   treemap: null,
+  treemapSnapshot: null,
+  treemapSnapshots: [],
   duplicates: [],
 
   activeScanKind: 'idle',
@@ -195,6 +203,11 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
 
   setActiveTab: (tab) => set({ activeTab: tab }),
   toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  selectCachedTreemap: (snapshot) =>
+    set({
+      treemap: snapshot.tree,
+      treemapSnapshot: snapshot,
+    }),
 
   showToast: (message, tone = 'info') => {
     if (toastTimer !== null) window.clearTimeout(toastTimer);
@@ -230,6 +243,7 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
         const activeWsGib = usedGib * 0.62;
         const standbyGib = Math.max(0.4, usedGib * 0.30);
         const modifiedGib = Math.max(0.15, usedGib * 0.08);
+        const initialSnap = boot.treemap_snapshot ?? null;
 
         set({
           booted: true,
@@ -244,6 +258,10 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
           scanProgress: boot.scan_progress,
           isServiceIpc: boot.is_service_ipc,
           isElevated: boot.is_elevated,
+          mftAvailable: Boolean(boot.mft_available ?? boot.is_elevated),
+          treemap: initialSnap ? initialSnap.tree : null,
+          treemapSnapshot: initialSnap,
+          treemapSnapshots: boot.treemap_snapshots ?? (initialSnap ? [initialSnap] : []),
           updateState: boot.update_state,
           ramHistory: seedOrganicSeries(usedGib, 0.09, 1.2),
           vramHistory: seedOrganicSeries(vramGib, 0.14, 2.5),
@@ -289,17 +307,53 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
 
     const offTreemap = onBridgeEvent('treemap_scanned', (payload) => {
       const isZh = get().config?.language !== 'en_us';
-      set({ treemap: payload.tree, activeScanKind: 'idle' });
+      const snap = payload.snapshot ?? null;
+      set((s) => ({
+        treemap: payload.tree,
+        treemapSnapshot: snap ?? s.treemapSnapshot,
+        treemapSnapshots: payload.snapshots ?? s.treemapSnapshots,
+        activeScanKind: 'idle',
+      }));
+      const timing =
+        snap && snap.elapsed_ms >= 0
+          ? snap.elapsed_ms < 1000
+            ? `${Math.max(1, Math.round(snap.elapsed_ms))}ms`
+            : `${(snap.elapsed_ms / 1000).toFixed(1)}s`
+          : '';
+      const engineLabel =
+        snap?.engine === 'ntfs_mft'
+          ? 'NTFS $MFT'
+          : snap?.engine === 'parallel_fs'
+            ? isZh
+              ? '多线程并行'
+              : 'Parallel'
+            : isZh
+              ? '低扰静音'
+              : 'Quiet';
       get().showToast(
         payload.cancelled
           ? isZh
-            ? '磁盘分析已停止（已展示已扫描结果）'
+            ? '磁盘分析已停止（已展示并缓存已扫描结果）'
             : 'Disk analysis stopped (partial result ready)'
           : isZh
-            ? `磁盘空间分析完成：${payload.tree.name}`
-            : `Disk analysis complete: ${payload.tree.name}`,
+            ? `磁盘分析完成：${payload.tree.name}${timing ? `（${engineLabel} · ${timing}，已自动缓存）` : ''}`
+            : `Disk analysis complete: ${payload.tree.name}${timing ? ` (${engineLabel} · ${timing}, cached)` : ''}`,
         payload.cancelled ? 'warn' : 'success',
       );
+    });
+
+    const offTreemapCache = onBridgeEvent('treemap_cache_updated', ({ snapshots }) => {
+      set((s) => {
+        const curRoot = s.treemapSnapshot?.root.toLowerCase();
+        const refreshed = curRoot
+          ? snapshots.find((item) => item.root.toLowerCase() === curRoot) ?? null
+          : null;
+        return {
+          treemapSnapshots: snapshots,
+          treemapSnapshot: refreshed ?? s.treemapSnapshot,
+          treemap: refreshed ? refreshed.tree : s.treemap,
+        };
+      });
     });
 
     const offDupes = onBridgeEvent('duplicates_found', (payload) => {
@@ -331,6 +385,7 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
       offProgress();
       offCleanup();
       offTreemap();
+      offTreemapCache();
       offDupes();
       offUpdate();
       offNavigate();

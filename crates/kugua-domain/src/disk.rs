@@ -11,12 +11,12 @@ use jwalk::{Parallelism, WalkDir};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const MAX_DUPLICATE_FILES_SCAN: usize = 250_000;
 const MAX_FALLBACK_TREE_DEPTH: usize = 128;
@@ -30,6 +30,8 @@ pub struct ScanControl {
     pub cancel: Arc<AtomicBool>,
     pub paused: Arc<AtomicBool>,
     pub intensity: Arc<AtomicU8>,
+    started_at: Instant,
+    last_yield_ms: Arc<AtomicU64>,
 }
 
 impl Default for ScanControl {
@@ -44,6 +46,8 @@ impl ScanControl {
             cancel: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             intensity: Arc::new(AtomicU8::new(intensity.as_u8())),
+            started_at: Instant::now(),
+            last_yield_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -52,6 +56,8 @@ impl ScanControl {
             cancel,
             paused: Arc::new(AtomicBool::new(false)),
             intensity: Arc::new(AtomicU8::new(intensity.as_u8())),
+            started_at: Instant::now(),
+            last_yield_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -59,6 +65,10 @@ impl ScanControl {
         self.cancel.store(false, Ordering::Relaxed);
         self.paused.store(false, Ordering::Relaxed);
         self.intensity.store(intensity.as_u8(), Ordering::Relaxed);
+        self.last_yield_ms.store(
+            self.started_at.elapsed().as_millis() as u64,
+            Ordering::Relaxed,
+        );
     }
 
     pub fn request_cancel(&self) {
@@ -137,17 +147,36 @@ impl ScanControl {
         self.is_cancelled()
     }
 
-    /// Gentle pacing sleep so Quiet/Balanced scans NEVER max out SSD IOPS or spin up fans.
+    /// Time-budgeted pacing yield so Quiet/Balanced scans NEVER saturate SSD queues or spin up fans,
+    /// while avoiding Windows' 15.6ms timer-quantum trap caused by per-128-entry `sleep(2ms)` calls.
     pub fn throttle_yield(&self, entries_seen: u64) {
         match self.intensity() {
             ScanIntensity::Quiet => {
-                if (entries_seen & 0x7F) == 0 {
-                    std::thread::sleep(Duration::from_millis(2));
+                if (entries_seen & 0x3FF) == 0 {
+                    let now_ms = self.started_at.elapsed().as_millis() as u64;
+                    let prev = self.last_yield_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= 60
+                        && self
+                            .last_yield_ms
+                            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
                 }
             }
             ScanIntensity::Balanced => {
-                if (entries_seen & 0x3FF) == 0 {
-                    std::thread::sleep(Duration::from_millis(1));
+                if (entries_seen & 0xFFF) == 0 {
+                    let now_ms = self.started_at.elapsed().as_millis() as u64;
+                    let prev = self.last_yield_ms.load(Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= 180
+                        && self
+                            .last_yield_ms
+                            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
             }
             ScanIntensity::Turbo => {}
@@ -1364,8 +1393,8 @@ fn full_blake3_hex_cancellable(
                 if ctrl.check_pause_or_cancel(progress) {
                     return Ok(None);
                 }
-                if ctrl.intensity() == ScanIntensity::Quiet && chunks > 0 {
-                    std::thread::sleep(Duration::from_millis(2));
+                if chunks > 0 {
+                    ctrl.throttle_yield(chunks << 4);
                 }
             }
         }
@@ -1379,7 +1408,357 @@ fn full_blake3_hex_cancellable(
     Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
-/// Iterative depth-capped directory treemap builder (zero stack overflow on deep trees;
+struct TreemapLiveStats<'a> {
+    files: AtomicU64,
+    bytes: AtomicU64,
+    entries: AtomicU64,
+    top_done: AtomicUsize,
+    top_total: AtomicUsize,
+    started_at: Instant,
+    last_flush_ms: AtomicU64,
+    progress: Option<&'a Arc<Mutex<ScanProgress>>>,
+    control: Option<&'a ScanControl>,
+}
+
+impl<'a> TreemapLiveStats<'a> {
+    fn new(
+        progress: Option<&'a Arc<Mutex<ScanProgress>>>,
+        control: Option<&'a ScanControl>,
+    ) -> Self {
+        Self {
+            files: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            entries: AtomicU64::new(0),
+            top_done: AtomicUsize::new(0),
+            top_total: AtomicUsize::new(1),
+            started_at: Instant::now(),
+            last_flush_ms: AtomicU64::new(0),
+            progress,
+            control,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.control.is_some_and(ScanControl::is_cancelled)
+    }
+
+    fn check_control(&self, seen: u64) -> bool {
+        let Some(ctrl) = self.control else {
+            return false;
+        };
+        if ctrl.check_pause_or_cancel(self.progress) {
+            return true;
+        }
+        ctrl.throttle_yield(seen);
+        false
+    }
+
+    fn add_batch(&self, delta_files: u64, delta_bytes: u64, delta_entries: u64) -> u64 {
+        if delta_files > 0 {
+            self.files.fetch_add(delta_files, Ordering::Relaxed);
+        }
+        if delta_bytes > 0 {
+            self.bytes.fetch_add(delta_bytes, Ordering::Relaxed);
+        }
+        self.entries
+            .fetch_add(delta_entries, Ordering::Relaxed)
+            .saturating_add(delta_entries)
+    }
+
+    fn flush_progress(&self, path: Option<&Path>, folder_label: Option<&str>, force: bool) {
+        let Some(mtx) = self.progress else {
+            return;
+        };
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        if !force {
+            let prev = self.last_flush_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) < 110
+                || self
+                    .last_flush_ms
+                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+        } else {
+            self.last_flush_ms.store(now_ms, Ordering::Relaxed);
+        }
+        if let Ok(mut p) = mtx.lock() {
+            let done = self.top_done.load(Ordering::Relaxed);
+            let total = self.top_total.load(Ordering::Relaxed).max(1);
+            let pct = ((done.saturating_mul(98)) / total).min(98);
+            p.completed_rules = pct;
+            p.total_rules = 100;
+            p.files_scanned = self.files.load(Ordering::Relaxed);
+            p.bytes_found = self.bytes.load(Ordering::Relaxed);
+            p.candidates_found = done;
+            if let Some(dir_path) = path {
+                p.current_path = dir_path.to_string_lossy().into_owned();
+            }
+            if let Some(name) = folder_label {
+                p.current_label_zh = format!("正在统计目录：{name}");
+                p.current_label_en = format!("Scanning folder: {name}");
+            }
+        }
+    }
+}
+
+/// Zero-allocation iterative accumulator for directories at or beyond `max_depth`.
+/// Reuses `DirEntry::file_type()` and `DirEntry::metadata()` directly (zero extra Win32 stat syscalls)
+/// and never allocates `String`/`PathBuf`/`DiskTreemapNode` per leaf file.
+fn scan_subtree_summary(
+    root_dir: PathBuf,
+    start_depth: usize,
+    stats: &TreemapLiveStats<'_>,
+) -> (u64, u64) {
+    let mut stack = vec![(root_dir, start_depth)];
+    let mut total_bytes: u64 = 0;
+    let mut total_files: u64 = 0;
+    let mut local_files: u64 = 0;
+    let mut local_bytes: u64 = 0;
+    let mut local_entries: u64 = 0;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if stats.is_cancelled() {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in rd {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            local_entries += 1;
+            if (local_entries & 0xFF) == 0 {
+                let seen = stats.add_batch(local_files, local_bytes, local_entries);
+                local_files = 0;
+                local_bytes = 0;
+                local_entries = 0;
+                if stats.check_control(seen) {
+                    return (total_bytes, total_files);
+                }
+                stats.flush_progress(Some(&dir), None, false);
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                total_bytes = total_bytes.saturating_add(len);
+                total_files = total_files.saturating_add(1);
+                local_files += 1;
+                local_bytes = local_bytes.saturating_add(len);
+            } else if ft.is_dir()
+                && depth < MAX_FALLBACK_TREE_DEPTH
+                && !is_hardlink_blackhole_dir(&entry.file_name())
+            {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+
+    if local_files > 0 || local_bytes > 0 || local_entries > 0 {
+        stats.add_batch(local_files, local_bytes, local_entries);
+    }
+    (total_bytes, total_files)
+}
+
+fn scan_dir_node(
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    max_depth: usize,
+    max_children: usize,
+    stats: &TreemapLiveStats<'_>,
+    allow_parallel: bool,
+) -> DiskTreemapNode {
+    if stats.is_cancelled() {
+        return DiskTreemapNode {
+            name,
+            path,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            file_count: 0,
+            is_dir: true,
+            children: Vec::new(),
+        };
+    }
+
+    if depth >= max_depth {
+        let (size_bytes, file_count) = scan_subtree_summary(path.clone(), depth, stats);
+        return DiskTreemapNode {
+            name,
+            path,
+            size_bytes,
+            allocated_bytes: size_bytes,
+            file_count,
+            is_dir: true,
+            children: Vec::new(),
+        };
+    }
+
+    if depth <= 2 {
+        stats.flush_progress(Some(&path), None, false);
+    }
+
+    let Ok(rd) = std::fs::read_dir(&path) else {
+        return DiskTreemapNode {
+            name,
+            path,
+            size_bytes: 0,
+            allocated_bytes: 0,
+            file_count: 0,
+            is_dir: true,
+            children: Vec::new(),
+        };
+    };
+
+    let mut direct_file_bytes: u64 = 0;
+    let mut direct_file_count: u64 = 0;
+    let mut kept_files: Vec<DiskTreemapNode> = Vec::new();
+    let mut min_kept_file_size: u64 = 0;
+    let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+    let mut local_files: u64 = 0;
+    let mut local_bytes: u64 = 0;
+    let mut local_entries: u64 = 0;
+
+    for entry_res in rd {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        local_entries += 1;
+        if (local_entries & 0xFF) == 0 {
+            let seen = stats.add_batch(local_files, local_bytes, local_entries);
+            local_files = 0;
+            local_bytes = 0;
+            local_entries = 0;
+            if stats.check_control(seen) {
+                break;
+            }
+            stats.flush_progress(Some(&path), None, false);
+        }
+
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            direct_file_bytes = direct_file_bytes.saturating_add(len);
+            direct_file_count = direct_file_count.saturating_add(1);
+            local_files += 1;
+            local_bytes = local_bytes.saturating_add(len);
+
+            if max_children > 0 && (kept_files.len() < max_children || len > min_kept_file_size) {
+                let child_path = entry.path();
+                let child_name = entry.file_name().to_string_lossy().into_owned();
+                kept_files.push(DiskTreemapNode {
+                    name: child_name,
+                    path: child_path,
+                    size_bytes: len,
+                    allocated_bytes: len,
+                    file_count: 1,
+                    is_dir: false,
+                    children: Vec::new(),
+                });
+                if kept_files.len() >= max_children.saturating_mul(2).saturating_add(16) {
+                    kept_files.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+                    kept_files.truncate(max_children);
+                    min_kept_file_size = kept_files.last().map_or(0, |n| n.size_bytes);
+                }
+            }
+        } else if ft.is_dir() && depth < MAX_FALLBACK_TREE_DEPTH {
+            let fname = entry.file_name();
+            if is_hardlink_blackhole_dir(&fname) {
+                continue;
+            }
+            subdirs.push((entry.path(), fname.to_string_lossy().into_owned()));
+        }
+    }
+
+    if local_files > 0 || local_bytes > 0 || local_entries > 0 {
+        stats.add_batch(local_files, local_bytes, local_entries);
+    }
+
+    if depth == 0 {
+        stats
+            .top_total
+            .store(subdirs.len().max(1), Ordering::Relaxed);
+    }
+
+    let scan_child = |(child_path, child_name): (PathBuf, String)| -> DiskTreemapNode {
+        let seen = stats
+            .entries
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if stats.check_control(seen) {
+            return DiskTreemapNode {
+                name: child_name,
+                path: child_path,
+                size_bytes: 0,
+                allocated_bytes: 0,
+                file_count: 0,
+                is_dir: true,
+                children: Vec::new(),
+            };
+        }
+        let label_for_top = (depth == 0).then(|| child_name.clone());
+        let node = scan_dir_node(
+            child_path,
+            child_name,
+            depth + 1,
+            max_depth,
+            max_children,
+            stats,
+            allow_parallel,
+        );
+        if let Some(top_label) = label_for_top {
+            stats.top_done.fetch_add(1, Ordering::Relaxed);
+            stats.flush_progress(Some(&node.path), Some(&top_label), false);
+        }
+        node
+    };
+
+    let dir_children: Vec<DiskTreemapNode> = if allow_parallel && depth < 2 && subdirs.len() > 1 {
+        subdirs.into_par_iter().map(scan_child).collect()
+    } else {
+        subdirs.into_iter().map(scan_child).collect()
+    };
+
+    let mut total_size = direct_file_bytes;
+    let mut total_alloc = direct_file_bytes;
+    let mut total_files = direct_file_count;
+
+    let mut all_children = Vec::with_capacity(kept_files.len() + dir_children.len());
+    all_children.extend(kept_files);
+    for child in dir_children {
+        total_size = total_size.saturating_add(child.size_bytes);
+        total_alloc = total_alloc.saturating_add(child.allocated_bytes);
+        total_files = total_files.saturating_add(child.file_count);
+        all_children.push(child);
+    }
+
+    all_children.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
+    all_children.truncate(max_children);
+
+    DiskTreemapNode {
+        name,
+        path,
+        size_bytes: total_size,
+        allocated_bytes: total_alloc,
+        file_count: total_files,
+        is_dir: true,
+        children: all_children,
+    }
+}
+
+/// Depth-capped directory treemap builder (zero stack overflow on deep trees;
 /// strictly ignores symlinks/reparse points).
 pub fn scan_directory_treemap_fallback(
     root: &Path,
@@ -1389,8 +1768,11 @@ pub fn scan_directory_treemap_fallback(
     scan_directory_treemap_with_control(root, max_depth, max_children, None, None)
 }
 
-/// Controllable, pausable, instantaneously cancellable directory treemap scanner with live
-/// `ScanProgress`, `ScanIntensity` pacing, and automatic skipping of `WinSxS` hardlink black holes.
+/// Controllable, pausable, instantaneously cancellable directory treemap scanner with:
+/// - Zero extra `symlink_metadata` syscalls (reuses `DirEntry::file_type` & `DirEntry::metadata` directly)
+/// - Zero per-file heap allocations beyond `max_depth`
+/// - Work-stealing Rayon parallelism in `Balanced` / `Turbo` modes and low-I/O single-thread execution in `Quiet`
+/// - Automatic skipping of `WinSxS` hardlink black holes and symlinks/junctions.
 pub fn scan_directory_treemap_with_control(
     root: &Path,
     max_depth: usize,
@@ -1398,19 +1780,6 @@ pub fn scan_directory_treemap_with_control(
     progress: Option<&Arc<Mutex<ScanProgress>>>,
     control: Option<&ScanControl>,
 ) -> DiskTreemapNode {
-    enum Frame {
-        Enter {
-            path: PathBuf,
-            depth: usize,
-        },
-        Exit {
-            name: String,
-            path: PathBuf,
-            depth: usize,
-            child_count: usize,
-        },
-    }
-
     let eff_intensity = control
         .map(ScanControl::intensity)
         .unwrap_or(ScanIntensity::Quiet);
@@ -1433,194 +1802,115 @@ pub fn scan_directory_treemap_with_control(
         }
     }
 
-    let mut stack = vec![Frame::Enter {
-        path: root.to_path_buf(),
-        depth: 0,
-    }];
-    let mut results: Vec<DiskTreemapNode> = Vec::with_capacity(256);
-    let mut visited: u64 = 0;
-    let mut pending_files: u64 = 0;
-    let mut pending_bytes: u64 = 0;
-    let mut top_total: usize = 1;
-    let mut top_done: usize = 0;
-    let mut cancelled_mid = false;
+    let root_name = root
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
 
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::Enter { path, depth } => {
-                visited += 1;
-                if let Some(ctrl) = control {
-                    if visited == 1 || (visited & 0x7F) == 0 {
-                        if ctrl.check_pause_or_cancel(progress) {
-                            cancelled_mid = true;
-                            // Skip remaining Enter frames while letting Exit frames aggregate partial results!
-                            stack.retain(|f| matches!(f, Frame::Exit { .. }));
-                            continue;
-                        }
-                        ctrl.throttle_yield(visited);
-                    }
-                }
-
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
-
-                if depth > MAX_FALLBACK_TREE_DEPTH
-                    || (depth > 0 && path.file_name().is_some_and(is_hardlink_blackhole_dir))
-                {
-                    results.push(DiskTreemapNode {
-                        name,
-                        path,
-                        size_bytes: 0,
-                        allocated_bytes: 0,
-                        file_count: 0,
-                        is_dir: true,
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
-
-                let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                    results.push(DiskTreemapNode {
-                        name,
-                        path,
-                        size_bytes: 0,
-                        allocated_bytes: 0,
-                        file_count: 0,
-                        is_dir: false,
-                        children: Vec::new(),
-                    });
-                    continue;
-                };
-
-                if meta.file_type().is_symlink() {
-                    results.push(DiskTreemapNode {
-                        name,
-                        path,
-                        size_bytes: 0,
-                        allocated_bytes: 0,
-                        file_count: 0,
-                        is_dir: false,
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
-
-                if meta.is_file() {
-                    let len = meta.len();
-                    pending_files += 1;
-                    pending_bytes = pending_bytes.saturating_add(len);
-                    if pending_files >= 256 {
-                        add_progress_files(progress, pending_files);
-                        add_progress_bytes(progress, pending_bytes);
-                        pending_files = 0;
-                        pending_bytes = 0;
-                    }
-                    results.push(DiskTreemapNode {
-                        name,
-                        path,
-                        size_bytes: len,
-                        allocated_bytes: len,
-                        file_count: 1,
-                        is_dir: false,
-                        children: Vec::new(),
-                    });
-                    continue;
-                }
-
-                if depth <= 2 {
-                    update_progress_path(progress, &path);
-                }
-
-                let entries: Vec<PathBuf> = std::fs::read_dir(&path)
-                    .map(|rd| rd.flatten().map(|e| e.path()).collect())
-                    .unwrap_or_default();
-                if depth == 0 {
-                    top_total = entries.len().max(1);
-                }
-
-                stack.push(Frame::Exit {
-                    name,
-                    path,
-                    depth,
-                    child_count: entries.len(),
-                });
-                for child_path in entries.into_iter().rev() {
-                    stack.push(Frame::Enter {
-                        path: child_path,
-                        depth: depth + 1,
-                    });
-                }
-            }
-            Frame::Exit {
-                name,
-                path,
-                depth,
-                child_count,
-            } => {
-                let take_n = if cancelled_mid {
-                    child_count.min(results.len())
-                } else {
-                    child_count
-                };
-                let start = results.len().saturating_sub(take_n);
-                let drained: Vec<DiskTreemapNode> = results.drain(start..).collect();
-                let mut total_size = 0u64;
-                let mut total_alloc = 0u64;
-                let mut total_files = 0u64;
-                let mut kept = Vec::new();
-                for node in drained {
-                    total_size = total_size.saturating_add(node.size_bytes);
-                    total_alloc = total_alloc.saturating_add(node.allocated_bytes);
-                    total_files = total_files.saturating_add(node.file_count);
-                    if depth < max_depth {
-                        kept.push(node);
-                    }
-                }
-                kept.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
-                kept.truncate(max_children);
-
-                if depth == 1 {
-                    top_done += 1;
-                    let pct = ((top_done * 98) / top_total).min(98);
-                    update_progress_rule(
-                        progress,
-                        &format!("正在统计目录：{name}"),
-                        &format!("Scanning folder: {name}"),
-                        pct,
-                        100,
-                        top_done,
-                        total_size,
-                    );
-                }
-
-                results.push(DiskTreemapNode {
-                    name,
-                    path,
-                    size_bytes: total_size,
-                    allocated_bytes: total_alloc,
-                    file_count: total_files,
-                    is_dir: true,
-                    children: kept,
-                });
-            }
-        }
+    if control.is_some_and(|c| c.check_pause_or_cancel(progress)) {
+        return DiskTreemapNode {
+            name: root_name,
+            path: root.to_path_buf(),
+            size_bytes: 0,
+            allocated_bytes: 0,
+            file_count: 0,
+            is_dir: true,
+            children: Vec::new(),
+        };
     }
 
-    add_progress_files(progress, pending_files);
-    add_progress_bytes(progress, pending_bytes);
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return DiskTreemapNode {
+            name: root_name,
+            path: root.to_path_buf(),
+            size_bytes: 0,
+            allocated_bytes: 0,
+            file_count: 0,
+            is_dir: true,
+            children: Vec::new(),
+        };
+    };
 
-    let root_node = results.pop().unwrap_or_else(|| DiskTreemapNode {
-        name: root.to_string_lossy().into_owned(),
-        path: root.to_path_buf(),
-        size_bytes: 0,
-        allocated_bytes: 0,
-        file_count: 0,
-        is_dir: true,
-        children: Vec::new(),
-    });
+    if root_meta.file_type().is_symlink() {
+        return DiskTreemapNode {
+            name: root_name,
+            path: root.to_path_buf(),
+            size_bytes: 0,
+            allocated_bytes: 0,
+            file_count: 0,
+            is_dir: false,
+            children: Vec::new(),
+        };
+    }
+
+    if root_meta.is_file() {
+        let len = root_meta.len();
+        add_progress_files(progress, 1);
+        add_progress_bytes(progress, len);
+        return DiskTreemapNode {
+            name: root_name,
+            path: root.to_path_buf(),
+            size_bytes: len,
+            allocated_bytes: len,
+            file_count: 1,
+            is_dir: false,
+            children: Vec::new(),
+        };
+    }
+
+    let stats = TreemapLiveStats::new(progress, control);
+    let worker_threads = eff_intensity.worker_threads().min(12);
+    let root_node = if worker_threads > 1 {
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_threads)
+            .thread_name(|idx| format!("kugua-treemap-{idx}"))
+            .build()
+        {
+            pool.install(|| {
+                scan_dir_node(
+                    root.to_path_buf(),
+                    root_name.clone(),
+                    0,
+                    max_depth,
+                    max_children,
+                    &stats,
+                    true,
+                )
+            })
+        } else {
+            scan_dir_node(
+                root.to_path_buf(),
+                root_name.clone(),
+                0,
+                max_depth,
+                max_children,
+                &stats,
+                false,
+            )
+        }
+    } else {
+        scan_dir_node(
+            root.to_path_buf(),
+            root_name.clone(),
+            0,
+            max_depth,
+            max_children,
+            &stats,
+            false,
+        )
+    };
+
+    let cancelled_mid = control.is_some_and(ScanControl::is_cancelled);
+    stats.flush_progress(Some(root), None, true);
+    if let Some(mtx) = progress {
+        if let Ok(mut p) = mtx.lock() {
+            p.files_scanned = root_node.file_count.max(p.files_scanned);
+            p.bytes_found = root_node.size_bytes.max(p.bytes_found);
+            p.cancelled = cancelled_mid;
+            p.paused = false;
+        }
+    }
     update_progress_rule(
         progress,
         if cancelled_mid {
@@ -1639,6 +1929,185 @@ pub fn scan_directory_treemap_with_control(
         root_node.size_bytes,
     );
     root_node
+}
+
+const MAX_CACHED_TREEMAP_ENTRIES: usize = 6;
+const MAX_TREEMAP_CACHE_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Cached result of a completed Disk Map treemap scan, persisted locally so reopening Disk Map
+/// or switching drives renders immediately instead of re-walking the entire drive every time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedTreemapSnapshot {
+    pub root: String,
+    pub scanned_at: chrono::DateTime<Utc>,
+    pub elapsed_ms: u64,
+    /// `"ntfs_mft"` | `"parallel_fs"` | `"quiet_fs"`
+    pub engine: String,
+    pub cancelled: bool,
+    pub tree: DiskTreemapNode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreemapCacheStore {
+    pub schema_version: u32,
+    pub last_root: Option<String>,
+    pub entries: Vec<CachedTreemapSnapshot>,
+}
+
+impl Default for TreemapCacheStore {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            last_root: None,
+            entries: Vec::new(),
+        }
+    }
+}
+
+pub fn normalize_treemap_root_key(root: &str) -> String {
+    let trimmed = root.trim().replace('/', "\\");
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return format!("{}\\", trimmed.to_ascii_lowercase());
+    }
+    if trimmed.len() == 3 && trimmed.as_bytes()[1] == b':' && trimmed.as_bytes()[2] == b'\\' {
+        return trimmed.to_ascii_lowercase();
+    }
+    let no_trail = trimmed.trim_end_matches('\\');
+    if no_trail.is_empty() {
+        "/".to_string()
+    } else if no_trail.len() == 2 && no_trail.as_bytes()[1] == b':' {
+        format!("{}\\", no_trail.to_ascii_lowercase())
+    } else {
+        no_trail.to_ascii_lowercase()
+    }
+}
+
+fn prune_node_paths(node: &mut DiskTreemapNode, targets: &[String]) -> (u64, u64, u64) {
+    let mut removed_bytes = 0u64;
+    let mut removed_alloc = 0u64;
+    let mut removed_files = 0u64;
+    let mut kept = Vec::with_capacity(node.children.len());
+
+    for mut child in std::mem::take(&mut node.children) {
+        let key = normalize_treemap_root_key(&child.path.to_string_lossy());
+        if targets.iter().any(|t| t == &key) {
+            removed_bytes = removed_bytes.saturating_add(child.size_bytes);
+            removed_alloc = removed_alloc.saturating_add(child.allocated_bytes);
+            removed_files = removed_files.saturating_add(child.file_count);
+        } else {
+            let (rb, ra, rf) = prune_node_paths(&mut child, targets);
+            removed_bytes = removed_bytes.saturating_add(rb);
+            removed_alloc = removed_alloc.saturating_add(ra);
+            removed_files = removed_files.saturating_add(rf);
+            kept.push(child);
+        }
+    }
+
+    node.children = kept;
+    node.size_bytes = node.size_bytes.saturating_sub(removed_bytes);
+    node.allocated_bytes = node.allocated_bytes.saturating_sub(removed_alloc);
+    node.file_count = node.file_count.saturating_sub(removed_files);
+    (removed_bytes, removed_alloc, removed_files)
+}
+
+impl TreemapCacheStore {
+    pub fn load_optional(path: &Path) -> Self {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return Self::default();
+        };
+        if meta.file_type().is_symlink() || meta.len() > MAX_TREEMAP_CACHE_BYTES {
+            return Self::default();
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut store) if store.schema_version == 1 => {
+                store.entries.truncate(MAX_CACHED_TREEMAP_ENTRIES);
+                store
+            }
+            _ => Self::default(),
+        }
+    }
+
+    pub fn upsert(&mut self, snapshot: CachedTreemapSnapshot) {
+        let key = normalize_treemap_root_key(&snapshot.root);
+        self.entries
+            .retain(|e| normalize_treemap_root_key(&e.root) != key);
+        self.last_root = Some(snapshot.root.clone());
+        self.entries.insert(0, snapshot);
+        self.entries.truncate(MAX_CACHED_TREEMAP_ENTRIES);
+    }
+
+    pub fn latest(&self) -> Option<&CachedTreemapSnapshot> {
+        if let Some(ref last) = self.last_root {
+            let key = normalize_treemap_root_key(last);
+            if let Some(found) = self
+                .entries
+                .iter()
+                .find(|e| normalize_treemap_root_key(&e.root) == key)
+            {
+                return Some(found);
+            }
+        }
+        self.entries.first()
+    }
+
+    pub fn prune_deleted_paths(&mut self, deleted_paths: &[PathBuf]) -> bool {
+        if deleted_paths.is_empty() || self.entries.is_empty() {
+            return false;
+        }
+        let targets: Vec<String> = deleted_paths
+            .iter()
+            .map(|p| normalize_treemap_root_key(&p.to_string_lossy()))
+            .collect();
+        let mut changed = false;
+        for entry in &mut self.entries {
+            let (rb, _, rf) = prune_node_paths(&mut entry.tree, &targets);
+            if rb > 0 || rf > 0 {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to overwrite symlink treemap cache path",
+                ));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = serde_json::to_vec(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        static CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let nonce = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let seq = CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".treemap-cache.{pid}.{nonce}.{seq}.tmp"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        if let Err(err) = file.write_all(&body).and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        drop(file);
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// Safe SQLite lossless `VACUUM`: checks symlink/reparse on target and ancestors,

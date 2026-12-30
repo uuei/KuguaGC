@@ -59,15 +59,15 @@ export function ScanThrottleBar({
             <span className="font-mono text-[11px] text-[var(--ink-3)]">
               {intensity === 'quiet'
                 ? isZh
-                  ? '1 线程 · 低 I/O 优先 · CPU < 8%'
-                  : '1 thread · Low I/O · <8% CPU'
+                  ? '1 线程 · 低 I/O 优先 · 时间片平滑节流'
+                  : '1 thread · Low I/O · Time-sliced'
                 : intensity === 'balanced'
                   ? isZh
-                    ? '4 线程均衡 · 前台无感'
-                    : '4 threads balanced'
+                    ? '4 线程并行 · 前台无感'
+                    : '4 threads parallel'
                   : isZh
-                    ? '75% 核心封顶 · NVMe 高速'
-                    : '75% core cap · NVMe burst'}
+                    ? '75% 核心并行 · NVMe 高速'
+                    : '75% cores parallel · NVMe burst'}
             </span>
           )}
         </div>

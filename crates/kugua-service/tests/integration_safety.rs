@@ -1697,3 +1697,107 @@ fn v2_2_3_bulk_system_temp_fast_cleanup_and_audit_aggregation() {
     assert!(fresh_file.exists());
     assert!(!old_subdir.exists());
 }
+
+#[test]
+fn v2_2_4_parallel_treemap_speed_accuracy_and_persistent_cache() {
+    use kugua_domain::disk::{
+        scan_directory_treemap_with_control, CachedTreemapSnapshot, ScanControl, ScanProgress,
+        TreemapCacheStore,
+    };
+    use kugua_domain::types::ScanIntensity;
+    use std::sync::Mutex;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Create a multi-branch tree extending PAST max_depth=4 (6 levels deep) + WinSxS blackhole
+    let deep_dir = root
+        .join("alpha")
+        .join("b")
+        .join("c")
+        .join("d")
+        .join("e")
+        .join("f");
+    std::fs::create_dir_all(&deep_dir).unwrap();
+    let winsxs = root.join("Windows").join("WinSxS");
+    std::fs::create_dir_all(&winsxs).unwrap();
+    std::fs::write(winsxs.join("hardlink_blob.dll"), vec![0u8; 99_999]).unwrap();
+
+    let mut expected_bytes = 0u64;
+    let mut expected_files = 0u64;
+
+    // 400 files spread across shallow and deep folders
+    for branch in ["alpha", "beta", "gamma", "delta"] {
+        let bdir = root.join(branch).join("sub");
+        std::fs::create_dir_all(&bdir).unwrap();
+        for i in 0..80 {
+            let sz = 1024 + (i as usize * 17);
+            std::fs::write(bdir.join(format!("f_{i}.dat")), vec![0x2Au8; sz]).unwrap();
+            expected_bytes += sz as u64;
+            expected_files += 1;
+        }
+    }
+    for i in 0..80 {
+        let sz = 2048;
+        std::fs::write(deep_dir.join(format!("deep_{i}.bin")), vec![0x55u8; sz]).unwrap();
+        expected_bytes += sz as u64;
+        expected_files += 1;
+    }
+
+    // 1. Quiet mode must accurately sum deep files beyond max_depth, skip WinSxS, and finish fast
+    let quiet_ctrl = ScanControl::new(ScanIntensity::Quiet);
+    let quiet_prog = Arc::new(Mutex::new(ScanProgress::default()));
+    let t0 = std::time::Instant::now();
+    let quiet_tree =
+        scan_directory_treemap_with_control(root, 4, 32, Some(&quiet_prog), Some(&quiet_ctrl));
+    let quiet_elapsed = t0.elapsed();
+    assert_eq!(quiet_tree.size_bytes, expected_bytes);
+    assert_eq!(quiet_tree.file_count, expected_files);
+    assert!(
+        quiet_elapsed < std::time::Duration::from_secs(5),
+        "Quiet scan took too long on 400 files: {quiet_elapsed:?}"
+    );
+
+    // 2. Balanced parallel scan must match Quiet totals identically
+    let bal_ctrl = ScanControl::new(ScanIntensity::Balanced);
+    let bal_prog = Arc::new(Mutex::new(ScanProgress::default()));
+    let bal_tree =
+        scan_directory_treemap_with_control(root, 4, 32, Some(&bal_prog), Some(&bal_ctrl));
+    assert_eq!(bal_tree.size_bytes, expected_bytes);
+    assert_eq!(bal_tree.file_count, expected_files);
+
+    // 3. Persistent TreemapCacheStore atomic round-trip + deletion pruning
+    let cache_path = tmp.path().join("cache").join("treemap-cache.json");
+    let mut store = TreemapCacheStore::default();
+    store.upsert(CachedTreemapSnapshot {
+        root: root.to_string_lossy().into_owned(),
+        scanned_at: Utc::now(),
+        elapsed_ms: quiet_elapsed.as_millis() as u64,
+        engine: "parallel_fs".to_string(),
+        cancelled: false,
+        tree: bal_tree.clone(),
+    });
+    store.save_atomic(&cache_path).unwrap();
+
+    let mut reloaded = TreemapCacheStore::load_optional(&cache_path);
+    let latest = reloaded
+        .latest()
+        .expect("expected persisted treemap snapshot");
+    assert_eq!(latest.engine, "parallel_fs");
+    assert_eq!(latest.tree.size_bytes, expected_bytes);
+    assert_eq!(latest.tree.file_count, expected_files);
+
+    // Prune `beta` branch and verify root size/files shrink accurately
+    let beta_path = root.join("beta");
+    let beta_bytes = latest
+        .tree
+        .children
+        .iter()
+        .find(|c| c.path == beta_path)
+        .map(|c| c.size_bytes)
+        .expect("beta child present");
+    assert!(reloaded.prune_deleted_paths(std::slice::from_ref(&beta_path)));
+    let after = reloaded.latest().unwrap();
+    assert_eq!(after.tree.size_bytes, expected_bytes - beta_bytes);
+    assert_eq!(after.tree.file_count, expected_files - 80);
+}

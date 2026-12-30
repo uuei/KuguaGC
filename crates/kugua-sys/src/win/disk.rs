@@ -552,11 +552,12 @@ pub fn scan_volume_mft_cancellable(
 
     // Use the exact volume sector size (`bpb.bytes_per_sector`: 512 on 512e, 4096 on 4Kn) so
     // small-cluster (512/1024/2048B) fragmented runs are NEVER truncated or skewed!
+    // 4 MiB sequential chunks saturate modern NVMe sequential read throughput with 4x fewer syscalls.
     let align = (bpb.bytes_per_sector as usize).max(512);
-    let chunk_bytes = ((1024 * 1024) / align) * align;
+    let chunk_bytes = ((4 * 1024 * 1024) / align) * align;
     let mut chunk = vec![0u8; chunk_bytes];
     let mut scratch = vec![0u8; rec_size];
-    let mut records: Vec<ParsedMftRecord> = Vec::with_capacity(max_records_to_read.min(65_536));
+    let mut records: Vec<ParsedMftRecord> = Vec::with_capacity(max_records_to_read.min(524_288));
     let mut record_index: u64 = 0;
 
     'runs: for run in &extents.runs {

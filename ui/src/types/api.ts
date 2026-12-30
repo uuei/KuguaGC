@@ -161,6 +161,15 @@ export interface DiskTreemapNode {
   children: DiskTreemapNode[];
 }
 
+export interface CachedTreemapSnapshot {
+  root: string;
+  scanned_at: string;
+  elapsed_ms: number;
+  engine: 'ntfs_mft' | 'parallel_fs' | 'quiet_fs' | string;
+  cancelled: boolean;
+  tree: DiskTreemapNode;
+}
+
 export interface DuplicateGroup {
   hash_hex: string;
   file_size_bytes: number;
@@ -332,5 +341,8 @@ export interface BootstrapPayload {
   active_scan_kind: 'idle' | 'cleanup' | 'treemap' | 'dedup';
   is_service_ipc: boolean;
   is_elevated: boolean;
+  mft_available?: boolean;
+  treemap_snapshot?: CachedTreemapSnapshot | null;
+  treemap_snapshots?: CachedTreemapSnapshot[];
   update_state: UpdateStatePayload;
 }
