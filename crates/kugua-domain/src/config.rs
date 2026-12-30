@@ -30,7 +30,7 @@ pub enum ConfigError {
     ValidationFailed(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MemoryPolicyConfig {
     pub auto_trim_enabled: bool,
@@ -56,7 +56,7 @@ impl Default for MemoryPolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GovernorPolicyConfig {
     pub auto_eco_qos_enabled: bool,
@@ -85,7 +85,7 @@ impl Default for GovernorPolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CleanupPolicyConfig {
     pub recycle_bin_first: bool,
@@ -109,7 +109,7 @@ impl Default for CleanupPolicyConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WhitelistConfig {
     /// Process executable names (lowercase, e.g. "ollama.exe", "postgres.exe") excluded from trim/EcoQoS/reap.
@@ -505,5 +505,189 @@ impl AppPaths {
             data_dir: base,
             is_portable: false,
         }
+    }
+
+    /// Per-user interactive UI preferences file (`%APPDATA%\KuguaGC\ui-prefs.json` or next to portable exe),
+    /// always writable by the interactive user without administrator elevation even when `KuguaGCService`
+    /// owns `ProgramData\KuguaGC\kugua-gc.toml`.
+    pub fn ui_prefs_file(&self) -> PathBuf {
+        self.data_dir.join("ui-prefs.json")
+    }
+}
+
+impl KuguaGcConfig {
+    /// Returns `true` iff any privileged governance, memory policy, cleanup policy, or whitelist field
+    /// differs between `self` and `other`. Pure UI/UX changes (theme, language, layout, Bézier curve,
+    /// scan intensity, update check preferences) return `false`.
+    pub fn differs_in_privileged_policy(&self, other: &Self) -> bool {
+        self.portable_mode != other.portable_mode
+            || self.memory != other.memory
+            || self.governor != other.governor
+            || self.cleanup != other.cleanup
+            || self.whitelist != other.whitelist
+    }
+}
+
+/// Interactive per-user UI & update preferences stored in the current user's writable profile so
+/// switching themes (`carbon` / `paper` / `jade`), languages, Bézier curves, or update preferences
+/// NEVER triggers `[ELEVATION_REQUIRED]` against `KuguaGCService`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiPreferences {
+    pub language: Language,
+    pub ui_mode: UiMode,
+    pub theme: crate::types::UiTheme,
+    pub glass_mode: crate::types::GlassMode,
+    pub scan_intensity: crate::types::ScanIntensity,
+    pub bezier_easing: [f32; 4],
+    pub bento_order: Vec<String>,
+    pub check_updates_on_startup: bool,
+    pub auto_install_updates: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self::from_config(&KuguaGcConfig::default())
+    }
+}
+
+impl UiPreferences {
+    pub fn from_config(cfg: &KuguaGcConfig) -> Self {
+        Self {
+            language: cfg.language,
+            ui_mode: cfg.ui_mode,
+            theme: cfg.theme,
+            glass_mode: cfg.glass_mode,
+            scan_intensity: cfg.scan_intensity,
+            bezier_easing: cfg.bezier_easing,
+            bento_order: cfg.bento_order.clone(),
+            check_updates_on_startup: cfg.check_updates_on_startup,
+            auto_install_updates: cfg.auto_install_updates,
+        }
+    }
+
+    pub fn apply_to(&self, cfg: &mut KuguaGcConfig) {
+        cfg.language = self.language;
+        cfg.ui_mode = self.ui_mode;
+        cfg.theme = self.theme;
+        cfg.glass_mode = self.glass_mode;
+        cfg.scan_intensity = self.scan_intensity;
+        if self.bezier_easing.iter().all(|v| v.is_finite())
+            && (0.0..=1.0).contains(&self.bezier_easing[0])
+            && (0.0..=1.0).contains(&self.bezier_easing[2])
+        {
+            cfg.bezier_easing = self.bezier_easing;
+        }
+        if !self.bento_order.is_empty() && self.bento_order.len() <= 16 {
+            cfg.bento_order = self.bento_order.clone();
+        }
+        cfg.check_updates_on_startup = self.check_updates_on_startup;
+        cfg.auto_install_updates = self.auto_install_updates;
+    }
+
+    pub fn load_optional(path: &Path) -> Option<Self> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        let raw = std::fs::read_to_string(path).ok()?;
+        serde_json::from_str::<Self>(&raw).ok()
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(ConfigError::ValidationFailed(format!(
+                    "refusing to overwrite symlink ui prefs path {}",
+                    path.display()
+                )));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| ConfigError::WriteFailed {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| ConfigError::ValidationFailed(e.to_string()))?;
+        static UI_PREFS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let nonce = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let seq = UI_PREFS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(".ui-prefs.{pid}.{nonce}.{seq}.tmp"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|source| ConfigError::WriteFailed {
+                path: tmp_path.clone(),
+                source,
+            })?;
+        file.write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|source| {
+                let _ = std::fs::remove_file(&tmp_path);
+                ConfigError::WriteFailed {
+                    path: tmp_path.clone(),
+                    source,
+                }
+            })?;
+        drop(file);
+        std::fs::rename(&tmp_path, path).map_err(|source| {
+            let _ = std::fs::remove_file(&tmp_path);
+            ConfigError::WriteFailed {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod ui_prefs_tests {
+    use super::*;
+    use crate::types::{ScanIntensity, UiTheme};
+
+    #[test]
+    fn ui_preference_changes_are_not_classified_as_privileged_policy() {
+        let base = KuguaGcConfig::default();
+        let mut ui_only = base.clone();
+        ui_only.theme = UiTheme::Jade;
+        ui_only.language = Language::EnUs;
+        ui_only.ui_mode = UiMode::Simple;
+        ui_only.scan_intensity = ScanIntensity::Turbo;
+        ui_only.bezier_easing = [0.34, 1.0, 0.68, 1.0];
+        ui_only.auto_install_updates = true;
+        assert!(!ui_only.differs_in_privileged_policy(&base));
+
+        let mut priv_changed = base.clone();
+        priv_changed
+            .whitelist
+            .excluded_processes
+            .push("calc.exe".to_string());
+        assert!(priv_changed.differs_in_privileged_policy(&base));
+
+        let mut mem_changed = base.clone();
+        mem_changed.memory.high_watermark_percent = 90;
+        assert!(mem_changed.differs_in_privileged_policy(&base));
+
+        // Round-trip atomic persistence & overlay
+        let dir = tempfile::TempDir::new().unwrap();
+        let prefs_path = dir.path().join("ui-prefs.json");
+        UiPreferences::from_config(&ui_only)
+            .save_atomic(&prefs_path)
+            .unwrap();
+        let loaded = UiPreferences::load_optional(&prefs_path).unwrap();
+        let mut merged = base.clone();
+        loaded.apply_to(&mut merged);
+        assert_eq!(merged.theme, UiTheme::Jade);
+        assert_eq!(merged.language, Language::EnUs);
+        assert!(merged.auto_install_updates);
+        assert!(!merged.differs_in_privileged_policy(&base));
     }
 }

@@ -11,6 +11,7 @@ use std::path::Path;
 pub const GITHUB_RELEASES_API_HOST: &str = "api.github.com";
 pub const GITHUB_RELEASES_API_PATH: &str = "/repos/uuei/KuguaGC/releases/latest";
 pub const GITHUB_RELEASES_WEB_URL: &str = "https://github.com/uuei/KuguaGC/releases";
+pub const GITHUB_RELEASES_WEB_LATEST_URL: &str = "https://github.com/uuei/KuguaGC/releases/latest";
 pub const ALLOWED_GITHUB_URL_PREFIX: &str = "https://github.com/uuei/KuguaGC/";
 pub const ALLOWED_GITHUB_DOWNLOAD_PREFIX: &str =
     "https://github.com/uuei/KuguaGC/releases/download/";
@@ -413,6 +414,146 @@ pub fn parse_github_latest_release_json(
     })
 }
 
+/// Normalizes Windows IE / Clash / FlClash / env proxy strings into the exact format accepted by
+/// `WinHttpOpen(..., WINHTTP_ACCESS_TYPE_NAMED_PROXY, ...)`.
+/// Strips `http://` or `https://` scheme prefixes that break WinHTTP named proxy parsing while
+/// preserving `host:port` and `http=...;https=...` lists.
+pub fn normalize_winhttp_proxy(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // Skip socks-only URIs that WinHTTP NAMED_PROXY cannot speak directly
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks://")
+        || lower.starts_with("socks4://")
+        || lower.starts_with("socks5://")
+        || lower.starts_with("socks5h://")
+    {
+        return None;
+    }
+    let cleaned_parts: Vec<String> = trimmed
+        .split(';')
+        .filter_map(|part| {
+            let p = part.trim();
+            if p.is_empty() {
+                return None;
+            }
+            if let Some((proto, addr)) = p.split_once('=') {
+                let pr = proto.trim().to_ascii_lowercase();
+                if pr.starts_with("socks") {
+                    return None;
+                }
+                let a = addr
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .trim_end_matches('/');
+                if a.is_empty() {
+                    return None;
+                }
+                Some(format!("{pr}={a}"))
+            } else {
+                let a = p
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .trim_end_matches('/');
+                if a.is_empty() {
+                    None
+                } else {
+                    Some(a.to_string())
+                }
+            }
+        })
+        .collect();
+    if cleaned_parts.is_empty() {
+        None
+    } else {
+        Some(cleaned_parts.join(";"))
+    }
+}
+
+/// Extracts a release tag (e.g. `v2.2.1`) from GitHub's `https://github.com/uuei/KuguaGC/releases/latest`
+/// 302 `Location` header (`.../releases/tag/v2.2.1`).
+pub fn extract_tag_from_release_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let idx = trimmed.find("/releases/tag/")?;
+    let tail = &trimmed[idx + "/releases/tag/".len()..];
+    let tag = tail.split(['?', '#', '/']).next().unwrap_or("").trim();
+    if tag.is_empty() || tag.len() > 64 || parse_semver(tag).is_none() {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+/// Builds a canonical `ReleaseInfo` directly from a verified GitHub tag (e.g. from the zero-rate-limit
+/// `https://github.com/uuei/KuguaGC/releases/latest` redirect) when `api.github.com` hits anonymous
+/// HTTP 403 rate limits on shared proxy exit nodes.
+/// All download URLs stay strictly pinned to `https://github.com/uuei/KuguaGC/releases/download/<tag>/...`
+/// and still require full `.sha256` verification before execution.
+pub fn build_fallback_release_from_tag(
+    tag_name: &str,
+    current_version: &str,
+) -> anyhow::Result<ReleaseInfo> {
+    let tag = tag_name.trim();
+    let Some((_, _, _, is_pre)) = parse_semver(tag) else {
+        anyhow::bail!("Invalid fallback release tag `{tag}`");
+    };
+    let version = tag.trim_start_matches(['v', 'V']).to_string();
+    let html_url = format!("https://github.com/uuei/KuguaGC/releases/tag/{tag}");
+    if !is_safe_github_release_url(&html_url) {
+        anyhow::bail!("Refusing unsafe fallback release URL");
+    }
+    let dl_base = format!("{ALLOWED_GITHUB_DOWNLOAD_PREFIX}{tag}");
+    let setup_name = format!("KuguaGC-{version}-x64-setup.exe");
+    let setup_sha = format!("{setup_name}.sha256");
+    let zip_name = format!("KuguaGC-{version}-portable-x64.zip");
+    let zip_sha = format!("{zip_name}.sha256");
+
+    let assets = vec![
+        ReleaseAsset {
+            download_url: format!("{dl_base}/{setup_name}"),
+            name: setup_name,
+            size_bytes: 0,
+        },
+        ReleaseAsset {
+            download_url: format!("{dl_base}/{setup_sha}"),
+            name: setup_sha,
+            size_bytes: 0,
+        },
+        ReleaseAsset {
+            download_url: format!("{dl_base}/{zip_name}"),
+            name: zip_name,
+            size_bytes: 0,
+        },
+        ReleaseAsset {
+            download_url: format!("{dl_base}/{zip_sha}"),
+            name: zip_sha,
+            size_bytes: 0,
+        },
+    ];
+    if !assets
+        .iter()
+        .all(|a| is_safe_github_download_url(&a.download_url))
+    {
+        anyhow::bail!("Fallback asset URL failed allowlist check");
+    }
+
+    Ok(ReleaseInfo {
+        tag_name: tag.to_string(),
+        version,
+        title: format!("KuguaGC {tag}"),
+        html_url,
+        published_at: String::new(),
+        body_summary: String::new(),
+        is_newer: !is_pre && is_version_newer(tag, current_version),
+        assets,
+    })
+}
+
 fn sanitize_release_notes(raw: &str, max_chars: usize) -> String {
     let mut out = String::new();
     let mut count = 0usize;
@@ -567,5 +708,36 @@ mod tests {
             std::fs::read(ok_dest.join("KuguaGC.exe")).unwrap(),
             b"MZ-fake-pe"
         );
+    }
+
+    #[test]
+    fn winhttp_proxy_normalizer_and_zero_rate_limit_fallback_work() {
+        assert_eq!(
+            normalize_winhttp_proxy("http://127.0.0.1:7890/"),
+            Some("127.0.0.1:7890".to_string())
+        );
+        assert_eq!(
+            normalize_winhttp_proxy(
+                "http=http://127.0.0.1:7890;https=http://127.0.0.1:7890;socks=127.0.0.1:7891"
+            ),
+            Some("http=127.0.0.1:7890;https=127.0.0.1:7890".to_string())
+        );
+        assert_eq!(normalize_winhttp_proxy("socks5://127.0.0.1:1080"), None);
+
+        let tag = extract_tag_from_release_location(
+            "https://github.com/uuei/KuguaGC/releases/tag/v2.2.1?ref=latest",
+        )
+        .unwrap();
+        assert_eq!(tag, "v2.2.1");
+
+        let info = build_fallback_release_from_tag(&tag, "2.2.0").unwrap();
+        assert!(info.is_newer);
+        assert_eq!(info.version, "2.2.1");
+        let setup = info.select_asset(false).unwrap();
+        assert_eq!(setup.asset_name, "KuguaGC-2.2.1-x64-setup.exe");
+        assert!(setup.sha256_url.is_some());
+        let zip = info.select_asset(true).unwrap();
+        assert_eq!(zip.asset_name, "KuguaGC-2.2.1-portable-x64.zip");
+        assert!(zip.sha256_url.is_some());
     }
 }

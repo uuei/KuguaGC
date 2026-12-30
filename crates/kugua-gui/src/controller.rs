@@ -12,7 +12,7 @@
 //!   `ScanProgress` events every 160ms!
 
 use chrono::Utc;
-use kugua_domain::config::{AppPaths, KuguaGcConfig};
+use kugua_domain::config::{AppPaths, KuguaGcConfig, UiPreferences};
 use kugua_domain::disk::{build_cleanup_plan, ScanControl, ScanProgress};
 use kugua_domain::types::{
     CleanupCandidate, ExecutionPlan, MemoryTrimMode, PlanAction, ProcessIdentity, RiskLevel,
@@ -45,25 +45,45 @@ pub enum BackendBridge {
     ServiceIpc {
         client: IpcClient,
         local_disk: Box<InteractiveDiskExecutor>,
+        ui_prefs_path: PathBuf,
     },
-    PortableLocal(Arc<GovernorRuntime>),
+    PortableLocal {
+        runtime: Arc<GovernorRuntime>,
+        ui_prefs_path: PathBuf,
+    },
 }
 
 impl BackendBridge {
     pub fn connect_or_portable(paths: AppPaths) -> Self {
         let hal = kugua_sys::default_system_hal();
+        let ui_prefs_path = paths.ui_prefs_file();
         let client = IpcClient::default_pipe();
         if matches!(client.send(IpcCommand::Ping), Ok(IpcResult::Pong { .. })) {
             tracing::info!("Connected to privileged KuguaGCService via Named Pipe IPC.");
             let local_disk = Box::new(InteractiveDiskExecutor::new(hal, &paths));
-            return Self::ServiceIpc { client, local_disk };
+            return Self::ServiceIpc {
+                client,
+                local_disk,
+                ui_prefs_path,
+            };
         }
         let runtime = Arc::new(GovernorRuntime::new(hal, paths, false));
-        Self::PortableLocal(runtime)
+        Self::PortableLocal {
+            runtime,
+            ui_prefs_path,
+        }
     }
 
     pub fn is_service_ipc(&self) -> bool {
         matches!(self, Self::ServiceIpc { .. })
+    }
+
+    pub fn ui_prefs_path(&self) -> &std::path::Path {
+        match self {
+            Self::ServiceIpc { ui_prefs_path, .. } | Self::PortableLocal { ui_prefs_path, .. } => {
+                ui_prefs_path
+            }
+        }
     }
 
     pub fn scan_cleanup_with_control(
@@ -72,11 +92,15 @@ impl BackendBridge {
         control: &ScanControl,
     ) -> IpcResult {
         match self {
-            Self::ServiceIpc { client, local_disk } => {
+            Self::ServiceIpc {
+                client, local_disk, ..
+            } => {
                 let wl = InteractiveDiskExecutor::whitelist_from_service_ipc(client);
                 local_disk.scan_cleanup_with_control(&wl, Some(progress), control)
             }
-            Self::PortableLocal(rt) => rt.scan_cleanup_with_control(Some(progress), control),
+            Self::PortableLocal { runtime, .. } => {
+                runtime.scan_cleanup_with_control(Some(progress), control)
+            }
         }
     }
 
@@ -90,7 +114,9 @@ impl BackendBridge {
             Self::ServiceIpc { local_disk, .. } => {
                 local_disk.scan_treemap_with_control(root, Some(progress), control)
             }
-            Self::PortableLocal(rt) => rt.scan_treemap_with_control(root, Some(progress), control),
+            Self::PortableLocal { runtime, .. } => {
+                runtime.scan_treemap_with_control(root, Some(progress), control)
+            }
         }
     }
 
@@ -105,15 +131,17 @@ impl BackendBridge {
             Self::ServiceIpc { local_disk, .. } => {
                 local_disk.find_duplicates_with_control(root, min_bytes, Some(progress), control)
             }
-            Self::PortableLocal(rt) => {
-                rt.find_duplicates_with_control(root, min_bytes, Some(progress), control)
+            Self::PortableLocal { runtime, .. } => {
+                runtime.find_duplicates_with_control(root, min_bytes, Some(progress), control)
             }
         }
     }
 
     pub fn dispatch(&self, cmd: IpcCommand) -> IpcResult {
         match self {
-            Self::ServiceIpc { client, local_disk } => match cmd {
+            Self::ServiceIpc {
+                client, local_disk, ..
+            } => match cmd {
                 IpcCommand::ScanCleanupCandidates => {
                     let wl = InteractiveDiskExecutor::whitelist_from_service_ipc(client);
                     local_disk.scan_cleanup(&wl)
@@ -147,13 +175,13 @@ impl BackendBridge {
                     },
                 },
             },
-            Self::PortableLocal(rt) => rt.handle_command(cmd),
+            Self::PortableLocal { runtime, .. } => runtime.handle_command(cmd),
         }
     }
 
     pub fn background_tick(&self) {
         match self {
-            Self::PortableLocal(rt) => rt.background_tick(),
+            Self::PortableLocal { runtime, .. } => runtime.background_tick(),
             Self::ServiceIpc { client, .. } => {
                 let (foreground_pid, visible_pids) = kugua_sys::query_desktop_ui_context();
                 if foreground_pid.is_some() || !visible_pids.is_empty() {
@@ -168,8 +196,8 @@ impl BackendBridge {
 
     pub fn restore_on_exit(&self) {
         match self {
-            Self::PortableLocal(rt) => {
-                let _ = rt.shutdown_and_restore();
+            Self::PortableLocal { runtime, .. } => {
+                let _ = runtime.shutdown_and_restore();
             }
             Self::ServiceIpc { client, .. } => {
                 let _ = client.send(IpcCommand::RestoreAllProcesses);
@@ -229,10 +257,13 @@ pub struct GuiController {
 impl GuiController {
     pub fn new(backend: BackendBridge, host: Arc<dyn HostCallbacks>) -> Arc<Self> {
         let backend = Arc::new(backend);
-        let initial_cfg = match backend.dispatch(IpcCommand::GetConfig) {
+        let mut initial_cfg = match backend.dispatch(IpcCommand::GetConfig) {
             IpcResult::Config(c) => c,
             _ => KuguaGcConfig::default(),
         };
+        if let Some(prefs) = UiPreferences::load_optional(backend.ui_prefs_path()) {
+            prefs.apply_to(&mut initial_cfg);
+        }
         let bg_stop = Arc::new(AtomicBool::new(false));
         let bg_wake = Arc::new((Mutex::new(false), Condvar::new()));
 
@@ -284,10 +315,14 @@ impl GuiController {
     }
 
     pub fn current_config(&self) -> KuguaGcConfig {
-        match self.backend.dispatch(IpcCommand::GetConfig) {
+        let mut cfg = match self.backend.dispatch(IpcCommand::GetConfig) {
             IpcResult::Config(c) => c,
             _ => KuguaGcConfig::default(),
+        };
+        if let Some(prefs) = UiPreferences::load_optional(self.backend.ui_prefs_path()) {
+            prefs.apply_to(&mut cfg);
         }
+        cfg
     }
 
     pub fn emit_event(&self, event: &str, payload: Value) {
@@ -360,9 +395,31 @@ impl GuiController {
             }
             "update_config" => {
                 let cfg: KuguaGcConfig = parse_field(&params, "config")?;
+                cfg.validate().map_err(|e| e.to_string())?;
                 self.scan_control.set_intensity(cfg.scan_intensity);
-                match self.backend.dispatch(IpcCommand::UpdateConfig(cfg)) {
-                    IpcResult::Config(saved) => to_json(saved),
+
+                let prev = self.current_config();
+                let prefs = UiPreferences::from_config(&cfg);
+                let _ = prefs.save_atomic(self.backend.ui_prefs_path());
+
+                let privileged_changed = cfg.differs_in_privileged_policy(&prev);
+                if !privileged_changed
+                    && self.backend.is_service_ipc()
+                    && !kugua_sys::is_current_process_elevated()
+                {
+                    return to_json(cfg);
+                }
+
+                match self.backend.dispatch(IpcCommand::UpdateConfig(cfg.clone())) {
+                    IpcResult::Config(mut saved) => {
+                        prefs.apply_to(&mut saved);
+                        to_json(saved)
+                    }
+                    IpcResult::Error { ref code, .. }
+                        if code == "ELEVATION_REQUIRED" && !privileged_changed =>
+                    {
+                        to_json(cfg)
+                    }
                     other => unexpected_ipc(other),
                 }
             }
@@ -652,10 +709,7 @@ impl GuiController {
             IpcResult::Status(s) => s,
             other => return unexpected_ipc(other),
         };
-        let config = match self.backend.dispatch(IpcCommand::GetConfig) {
-            IpcResult::Config(c) => c,
-            _ => KuguaGcConfig::default(),
-        };
+        let config = self.current_config();
         let drives = match self.backend.dispatch(IpcCommand::ListLocalDrives) {
             IpcResult::Drives(d) => d,
             _ => Vec::new(),

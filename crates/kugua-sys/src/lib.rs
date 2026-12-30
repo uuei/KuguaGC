@@ -178,6 +178,7 @@ pub fn relaunch_self_elevated() -> anyhow::Result<()> {
 }
 
 /// Queries GitHub Releases (`uuei/KuguaGC`) over TLS using proxy-aware Windows WinHTTP
+/// (primary: `api.github.com`, automatic zero-rate-limit fallback: `github.com/.../releases/latest`)
 /// and compares the latest tag against `current_version`.
 pub fn check_github_latest_release(
     current_version: &str,
@@ -185,8 +186,20 @@ pub fn check_github_latest_release(
     #[cfg(target_os = "windows")]
     {
         let ua = format!("KuguaGC/{current_version}");
-        let body = win::update::fetch_github_latest_release_json(&ua)?;
-        kugua_domain::update::parse_github_latest_release_json(&body, current_version)
+        match win::update::fetch_github_latest_release_json(&ua).and_then(|body| {
+            kugua_domain::update::parse_github_latest_release_json(&body, current_version)
+        }) {
+            Ok(info) => Ok(info),
+            Err(api_err) => {
+                tracing::warn!(
+                    "Primary GitHub API update check failed ({api_err}); falling back to /releases/latest redirect."
+                );
+                let tag = win::update::fetch_github_latest_release_tag_fallback(&ua).map_err(
+                    |fb_err| anyhow::anyhow!("{api_err} (fallback also failed: {fb_err})"),
+                )?;
+                kugua_domain::update::build_fallback_release_from_tag(&tag, current_version)
+            }
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {

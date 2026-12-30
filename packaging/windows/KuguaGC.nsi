@@ -9,7 +9,7 @@
   !define TARGET_DIR "..\..\target\x86_64-pc-windows-msvc\release"
 !endif
 !ifndef VERSION
-  !define VERSION "2.2.0"
+  !define VERSION "2.2.1"
 !endif
 
 Name "KuguaGC by uuei"

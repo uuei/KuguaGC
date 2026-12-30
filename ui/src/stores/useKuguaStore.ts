@@ -25,6 +25,7 @@ export interface ToastNotice {
   id: number;
   message: string;
   tone: 'info' | 'success' | 'warn';
+  needsElevation?: boolean;
 }
 
 const HISTORY_LEN = 18;
@@ -198,10 +199,17 @@ export const useKuguaStore = create<KuguaState>((set, get) => ({
   showToast: (message, tone = 'info') => {
     if (toastTimer !== null) window.clearTimeout(toastTimer);
     const id = Date.now();
-    set({ toast: { id, message, tone } });
+    const needsElevation = message.includes('ELEVATION_REQUIRED');
+    const isZh = get().config?.language !== 'en_us';
+    const cleanMsg = needsElevation
+      ? isZh
+        ? '该系统级治理策略修改需要管理员权限，请点击右侧以管理员重启。'
+        : 'This system governance action requires Administrator elevation.'
+      : message.replace(/^Error:\s*/i, '');
+    set({ toast: { id, message: cleanMsg, tone, needsElevation } });
     toastTimer = window.setTimeout(() => {
       set((s) => (s.toast?.id === id ? { toast: null } : s));
-    }, 3800);
+    }, needsElevation ? 6500 : 3800);
   },
 
   clearToast: () => set({ toast: null }),

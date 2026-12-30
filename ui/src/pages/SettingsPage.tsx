@@ -345,7 +345,7 @@ export function SettingsPage() {
               />
               <div>
                 <div className="text-[15px] font-semibold text-[var(--ink-1)]">
-                  KuguaGC <span className="font-mono text-[12.5px] text-[var(--ink-3)]">v{status?.version ?? '2.2.0'}</span>
+                  KuguaGC <span className="font-mono text-[12.5px] text-[var(--ink-3)]">v{status?.version ?? '2.2.1'}</span>
                 </div>
                 <div className="text-[11.5px] text-[var(--ink-3)]">
                   by {status?.author ?? 'uuei'} · Rust Zero-Unsafe Core
@@ -456,13 +456,19 @@ export function SettingsPage() {
                     <span>
                       {updateState.state === 'checking'
                         ? isZh
-                          ? '正在检查 GitHub Releases...'
-                          : 'Checking GitHub Releases...'
-                        : updateState.state === 'error' && !updateState.message.includes('Windows WinHTTP')
-                          ? updateState.message
-                          : isZh
-                            ? `当前为 v${status?.version ?? '2.2.0'} · 支持应用内下载、SHA-256 校验与静默安装`
-                            : `On v${status?.version ?? '2.2.0'} · In-app SHA-256 auto-updater ready`}
+                          ? '正在检测 GitHub Releases（自动适配系统代理 / 无限流双通道）...'
+                          : 'Checking GitHub Releases (proxy-aware dual channel)...'
+                        : updateState.state === 'up_to_date'
+                          ? isZh
+                            ? `已是最新版本 v${updateState.current_version}（检测通道正常）`
+                            : `Up to date on v${updateState.current_version}`
+                          : updateState.state === 'error' && !updateState.message.includes('Windows WinHTTP')
+                            ? isZh
+                              ? `检测更新失败：${updateState.message}`
+                              : `Update check failed: ${updateState.message}`
+                            : isZh
+                              ? `当前为 v${status?.version ?? '2.2.1'} · 支持系统代理自动识别、SHA-256 校验与静默安装`
+                              : `On v${status?.version ?? '2.2.1'} · Proxy-aware SHA-256 auto-updater ready`}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-2">

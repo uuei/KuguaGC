@@ -5,8 +5,9 @@
 
 use crate::win::handles::{last_win32_error, to_wide_null_checked};
 use kugua_domain::update::{
-    extract_portable_zip_safely, is_safe_github_release_url, parse_allowlisted_https_url,
-    UpdatePackageKind, GITHUB_RELEASES_API_HOST, GITHUB_RELEASES_API_PATH,
+    extract_portable_zip_safely, extract_tag_from_release_location, is_safe_github_release_url,
+    normalize_winhttp_proxy, parse_allowlisted_https_url, UpdatePackageKind,
+    GITHUB_RELEASES_API_HOST, GITHUB_RELEASES_API_PATH, GITHUB_RELEASES_WEB_LATEST_URL,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -16,13 +17,17 @@ use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::GlobalFree;
 use windows_sys::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
-    WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
-    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpCloseHandle, WinHttpConnect, WinHttpGetIEProxyConfigForCurrentUser, WinHttpOpen,
+    WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+    WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_ACCESS_TYPE_NAMED_PROXY, WINHTTP_ACCESS_TYPE_NO_PROXY,
+    WINHTTP_CURRENT_USER_IE_PROXY_CONFIG, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -57,13 +62,126 @@ impl Drop for OwnedWinHttp {
     }
 }
 
-fn open_proxy_aware_session(
+/// Reads a NUL-terminated UTF-16 string pointer returned by WinHTTP and returns it as `Option<String>`.
+///
+/// # Safety
+/// `ptr` must be null or a valid NUL-terminated UTF-16 pointer allocated by Windows.
+unsafe fn read_pwstr_opt(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 4096 && *ptr.add(len) != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let slice = core::slice::from_raw_parts(ptr, len);
+    Some(String::from_utf16_lossy(slice))
+}
+
+/// Resolves an explicit Windows system proxy (e.g. FlClash / Clash / v2rayN `127.0.0.1:7890`)
+/// from Windows Internet Settings (`WinHttpGetIEProxyConfigForCurrentUser`) or `HTTPS_PROXY`/`HTTP_PROXY`.
+fn resolve_named_system_proxy() -> Option<(String, Option<String>)> {
+    let mut ie_cfg: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { core::mem::zeroed() };
+    // SAFETY: `ie_cfg` is a valid zero-initialized output struct; allocated LPWSTRs are freed below.
+    let ok = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut ie_cfg) };
+    let mut result = None;
+    if ok != 0 {
+        let proxy_raw = unsafe { read_pwstr_opt(ie_cfg.lpszProxy) };
+        let bypass_raw = unsafe { read_pwstr_opt(ie_cfg.lpszProxyBypass) };
+        if let Some(norm) = proxy_raw.as_deref().and_then(normalize_winhttp_proxy) {
+            let bypass = bypass_raw
+                .map(|b| b.trim().to_string())
+                .filter(|b| !b.is_empty());
+            result = Some((norm, bypass));
+        }
+        // SAFETY: Any non-null strings returned by WinHttpGetIEProxyConfigForCurrentUser must be GlobalFree'd.
+        unsafe {
+            if !ie_cfg.lpszAutoConfigUrl.is_null() {
+                GlobalFree(ie_cfg.lpszAutoConfigUrl.cast());
+            }
+            if !ie_cfg.lpszProxy.is_null() {
+                GlobalFree(ie_cfg.lpszProxy.cast());
+            }
+            if !ie_cfg.lpszProxyBypass.is_null() {
+                GlobalFree(ie_cfg.lpszProxyBypass.cast());
+            }
+        }
+    }
+    if result.is_some() {
+        return result;
+    }
+
+    for var in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(norm) = normalize_winhttp_proxy(&val) {
+                return Some((norm, None));
+            }
+        }
+    }
+    None
+}
+
+fn configure_session_defaults(session: &OwnedWinHttp, receive_timeout_ms: i32) {
+    // SAFETY: Valid WinHTTP session handle.
+    unsafe {
+        WinHttpSetTimeouts(session.as_raw(), 12_000, 15_000, 15_000, receive_timeout_ms);
+        let mut tls_both: u32 =
+            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+        let rc = WinHttpSetOption(
+            session.as_raw(),
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            (&mut tls_both as *mut u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+        if rc == 0 {
+            let mut tls12: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+            WinHttpSetOption(
+                session.as_raw(),
+                WINHTTP_OPTION_SECURE_PROTOCOLS,
+                (&mut tls12 as *mut u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+fn open_session_candidates(
     user_agent: &str,
     receive_timeout_ms: i32,
-) -> anyhow::Result<OwnedWinHttp> {
+) -> anyhow::Result<Vec<OwnedWinHttp>> {
     let ua_wide = to_wide_null_checked(user_agent)?;
+    let mut sessions = Vec::with_capacity(3);
+
+    // Tier 1: Explicit Windows IE/FlClash/Clash system proxy or HTTPS_PROXY env var
+    if let Some((proxy_str, bypass_opt)) = resolve_named_system_proxy() {
+        if let Ok(proxy_wide) = to_wide_null_checked(&proxy_str) {
+            let bypass_wide = bypass_opt
+                .as_deref()
+                .and_then(|b| to_wide_null_checked(b).ok());
+            let bypass_ptr = bypass_wide.as_ref().map_or(ptr::null(), |w| w.as_ptr());
+            // SAFETY: Valid UTF-16 NUL-terminated strings for named proxy mode.
+            let raw = unsafe {
+                WinHttpOpen(
+                    ua_wide.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                    proxy_wide.as_ptr(),
+                    bypass_ptr,
+                    0,
+                )
+            };
+            if let Some(s) = OwnedWinHttp::from_raw(raw) {
+                configure_session_defaults(&s, receive_timeout_ms);
+                sessions.push(s);
+            }
+        }
+    }
+
+    // Tier 2: Windows Automatic Proxy (PAC / WPAD / Win11 proxy service)
     // SAFETY: `ua_wide` is NUL-terminated UTF-16; proxy pointers are null for automatic proxy mode.
-    let raw_session = unsafe {
+    let raw_auto = unsafe {
         let s = WinHttpOpen(
             ua_wide.as_ptr(),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -83,13 +201,33 @@ fn open_proxy_aware_session(
             s
         }
     };
-    let session = OwnedWinHttp::from_raw(raw_session)
-        .ok_or_else(|| last_win32_error("WinHttpOpen failed"))?;
-    // SAFETY: Valid WinHTTP session handle.
-    unsafe {
-        WinHttpSetTimeouts(session.as_raw(), 8000, 8000, 10000, receive_timeout_ms);
+    if let Some(s) = OwnedWinHttp::from_raw(raw_auto) {
+        configure_session_defaults(&s, receive_timeout_ms);
+        sessions.push(s);
     }
-    Ok(session)
+
+    // Tier 3: Direct fallback in case a stale local proxy port is no longer listening
+    // SAFETY: `ua_wide` is NUL-terminated UTF-16.
+    let raw_direct = unsafe {
+        WinHttpOpen(
+            ua_wide.as_ptr(),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if let Some(s) = OwnedWinHttp::from_raw(raw_direct) {
+        configure_session_defaults(&s, receive_timeout_ms);
+        sessions.push(s);
+    }
+
+    if sessions.is_empty() {
+        return Err(last_win32_error(
+            "WinHttpOpen failed across all proxy modes",
+        ));
+    }
+    Ok(sessions)
 }
 
 fn query_header_string(request: &OwnedWinHttp, query: u32) -> Option<String> {
@@ -230,7 +368,7 @@ fn send_allowlisted_https_get(
         }
 
         if status_code != 200 {
-            anyhow::bail!("GitHub download returned HTTP {status_code}");
+            anyhow::bail!("GitHub returned HTTP {status_code}");
         }
 
         let content_length = query_header_string(&request, WINHTTP_QUERY_CONTENT_LENGTH)
@@ -242,12 +380,34 @@ fn send_allowlisted_https_get(
     anyhow::bail!("Too many redirects while downloading GitHub release asset")
 }
 
-/// Fetches `https://api.github.com/repos/uuei/KuguaGC/releases/latest` over TLS via WinHTTP.
+fn open_allowlisted_https_with_proxy_fallback(
+    user_agent: &str,
+    receive_timeout_ms: i32,
+    initial_url: &str,
+    extra_headers: &str,
+    max_redirects: usize,
+) -> anyhow::Result<(OwnedWinHttp, OwnedWinHttp, OwnedWinHttp, Option<u64>)> {
+    let sessions = open_session_candidates(user_agent, receive_timeout_ms)?;
+    let mut last_err = anyhow::anyhow!("WinHTTP request failed");
+    for session in sessions {
+        match send_allowlisted_https_get(&session, initial_url, extra_headers, max_redirects) {
+            Ok((connect, request, content_len)) => {
+                return Ok((session, connect, request, content_len));
+            }
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Fetches `https://api.github.com/repos/uuei/KuguaGC/releases/latest` over TLS via proxy-aware WinHTTP.
 pub fn fetch_github_latest_release_json(user_agent: &str) -> anyhow::Result<String> {
-    let session = open_proxy_aware_session(user_agent, 10_000)?;
     let url = format!("https://{GITHUB_RELEASES_API_HOST}{GITHUB_RELEASES_API_PATH}");
-    let (_connect, request, _) = send_allowlisted_https_get(
-        &session,
+    let (_session, _connect, request, _) = open_allowlisted_https_with_proxy_fallback(
+        user_agent,
+        20_000,
         &url,
         "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n",
         3,
@@ -291,14 +451,82 @@ pub fn fetch_github_latest_release_json(user_agent: &str) -> anyhow::Result<Stri
     String::from_utf8(body).map_err(|e| anyhow::anyhow!("Invalid UTF-8 from GitHub API: {e}"))
 }
 
+/// Zero-rate-limit fallback: queries `https://github.com/uuei/KuguaGC/releases/latest` (without
+/// following redirect) and reads the canonical `vX.Y.Z` tag directly from the `Location` header!
+/// Works even when `api.github.com` returns HTTP 403 rate limit on shared proxy nodes.
+pub fn fetch_github_latest_release_tag_fallback(user_agent: &str) -> anyhow::Result<String> {
+    let sessions = open_session_candidates(user_agent, 20_000)?;
+    let (host, port, path) = parse_allowlisted_https_url(GITHUB_RELEASES_WEB_LATEST_URL)?;
+    let verb_wide = to_wide_null_checked("HEAD")?;
+    let host_wide = to_wide_null_checked(&host)?;
+    let path_wide = to_wide_null_checked(&path)?;
+
+    let mut last_err = anyhow::anyhow!("GitHub latest redirect fallback failed");
+    for session in sessions {
+        let attempt: anyhow::Result<String> = (|| {
+            // SAFETY: Valid session and NUL-terminated allowlisted host `github.com`.
+            let connect = OwnedWinHttp::from_raw(unsafe {
+                WinHttpConnect(session.as_raw(), host_wide.as_ptr(), port, 0)
+            })
+            .ok_or_else(|| last_win32_error("WinHttpConnect failed"))?;
+            // SAFETY: Valid connect handle; TLS strictly enforced.
+            let request = OwnedWinHttp::from_raw(unsafe {
+                WinHttpOpenRequest(
+                    connect.as_raw(),
+                    verb_wide.as_ptr(),
+                    path_wide.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            })
+            .ok_or_else(|| last_win32_error("WinHttpOpenRequest failed"))?;
+
+            let mut disable_flags: u32 = WINHTTP_DISABLE_REDIRECTS;
+            // SAFETY: 4-byte u32 option.
+            unsafe {
+                WinHttpSetOption(
+                    request.as_raw(),
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    (&mut disable_flags as *mut u32).cast(),
+                    core::mem::size_of::<u32>() as u32,
+                );
+            }
+            // SAFETY: Valid request handle.
+            if unsafe { WinHttpSendRequest(request.as_raw(), ptr::null(), 0, ptr::null(), 0, 0, 0) }
+                == 0
+            {
+                return Err(last_win32_error("WinHttpSendRequest(HEAD) failed"));
+            }
+            // SAFETY: Valid sent request handle.
+            if unsafe { WinHttpReceiveResponse(request.as_raw(), ptr::null_mut()) } == 0 {
+                return Err(last_win32_error("WinHttpReceiveResponse(HEAD) failed"));
+            }
+            let loc = query_header_string(&request, WINHTTP_QUERY_LOCATION).ok_or_else(|| {
+                anyhow::anyhow!("GitHub /releases/latest did not return a redirect Location header")
+            })?;
+            extract_tag_from_release_location(&loc).ok_or_else(|| {
+                anyhow::anyhow!("Could not parse release tag from GitHub Location `{loc}`")
+            })
+        })();
+
+        match attempt {
+            Ok(tag) => return Ok(tag),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
 /// Downloads a small allowlisted HTTPS text asset (such as `.sha256` checksums).
 pub fn download_allowlisted_https_text(
     url: &str,
     user_agent: &str,
     max_bytes: u64,
 ) -> anyhow::Result<String> {
-    let session = open_proxy_aware_session(user_agent, 15_000)?;
-    let (_connect, request, _) = send_allowlisted_https_get(&session, url, "", 6)?;
+    let (_session, _connect, request, _) =
+        open_allowlisted_https_with_proxy_fallback(user_agent, 20_000, url, "", 6)?;
 
     let mut body = Vec::with_capacity(256);
     loop {
@@ -354,8 +582,8 @@ pub fn download_allowlisted_https_to_file(
         std::fs::create_dir_all(parent)?;
     }
 
-    let session = open_proxy_aware_session(user_agent, 30_000)?;
-    let (_connect, request, content_len) = send_allowlisted_https_get(&session, url, "", 6)?;
+    let (_session, _connect, request, content_len) =
+        open_allowlisted_https_with_proxy_fallback(user_agent, 45_000, url, "", 6)?;
     let total_bytes = content_len.unwrap_or(0);
     if total_bytes > max_bytes {
         anyhow::bail!("Release package ({total_bytes} bytes) exceeds safety limit");

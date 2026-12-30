@@ -1,4 +1,4 @@
-import { Minus, Square, X, Zap } from 'lucide-react';
+import { Download, Minus, Square, X, Zap } from 'lucide-react';
 import { useState } from 'react';
 import { getStrings } from '../../lib/i18n';
 import { useKuguaStore } from '../../stores/useKuguaStore';
@@ -13,16 +13,19 @@ interface TopHeaderProps {
 }
 
 /**
- * Integrated architectural top bar matching Quarra Labs (图2):
- * Breadcrumb + Live indicator on left; timeframe segmented pill, theme toggle,
- * stark primary Quick Trim CTA, and crisp Win11 frameless controls on right.
+ * Integrated architectural top bar:
+ * Breadcrumb + Live indicator on left; optional one-click update badge, timeframe pill,
+ * 3-theme switcher, stark primary Quick Trim CTA, and crisp Win11 frameless controls on right.
  */
 export function TopHeader({ timeRange, onTimeRangeChange }: TopHeaderProps) {
   const activeTab = useKuguaStore((s) => s.activeTab);
   const config = useKuguaStore((s) => s.config);
   const status = useKuguaStore((s) => s.status);
+  const updateState = useKuguaStore((s) => s.updateState);
   const patchConfig = useKuguaStore((s) => s.patchConfig);
   const trimMemory = useKuguaStore((s) => s.trimMemory);
+  const setActiveTab = useKuguaStore((s) => s.setActiveTab);
+  const downloadAndInstallUpdate = useKuguaStore((s) => s.downloadAndInstallUpdate);
   const windowAction = useKuguaStore((s) => s.windowAction);
 
   const [quickState, setQuickState] = useState<'idle' | 'loading' | 'done'>('idle');
@@ -69,8 +72,26 @@ export function TopHeader({ timeRange, onTimeRangeChange }: TopHeaderProps) {
         </span>
       </div>
 
-      {/* Right: Range Switcher + Theme + Stark CTA + Native Win11 Controls */}
+      {/* Right: Update Pill + Range Switcher + Theme + Stark CTA + Native Win11 Controls */}
       <div className="flex items-center gap-2">
+        {updateState.state === 'available' && (
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('settings');
+              if (updateState.release.can_auto_install) {
+                void downloadAndInstallUpdate();
+              }
+            }}
+            className="inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-[7px] border border-[var(--ok-border)] bg-[var(--ok-dim)] px-2.5 text-[11.5px] font-semibold text-[var(--ok)] transition-opacity hover:opacity-90"
+          >
+            <Download className="h-3 w-3" />
+            <span>
+              {isZh ? `更新 ${updateState.release.tag_name}` : `Update ${updateState.release.tag_name}`}
+            </span>
+          </button>
+        )}
+
         {activeTab === 'dashboard' && theme !== 'jade' && (
           <SegmentedTabs<TimeRange>
             id="top-range"

@@ -14,14 +14,13 @@ import {
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import NumberFlow from '@number-flow/react';
-import { Activity, GripVertical, Map as MapIcon, Zap } from 'lucide-react';
+import { Activity, Cpu, GripVertical, Zap } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { AllocationBlockGrid } from '../components/charts/AllocationBlockGrid';
 import { DotMatrixHistogram, type HistogramBin } from '../components/charts/DotMatrixHistogram';
 import { MicroBarSpark } from '../components/charts/MicroBarSpark';
-import { TopologyMatrixMap } from '../components/charts/TopologyMatrixMap';
+import { SystemResourceOverview } from '../components/charts/SystemResourceOverview';
 import type { TimeRange } from '../components/layout/TopHeader';
-import { SegmentedTabs } from '../components/motion/SegmentedTabs';
 import { SpringSwitch } from '../components/motion/SpringSwitch';
 import { ActionButton } from '../components/ui/ActionButton';
 import { formatBytes } from '../lib/bridge';
@@ -87,6 +86,7 @@ function classifyProcTag(name: string): string {
 export function DashboardPage({ timeRange }: { timeRange: TimeRange }) {
   const status = useKuguaStore((s) => s.status);
   const config = useKuguaStore((s) => s.config);
+  const drives = useKuguaStore((s) => s.drives);
   const processes = useKuguaStore((s) => s.processes);
   const shadows = useKuguaStore((s) => s.shadows);
   const auditLogs = useKuguaStore((s) => s.auditLogs);
@@ -101,7 +101,6 @@ export function DashboardPage({ timeRange }: { timeRange: TimeRange }) {
   const patchConfig = useKuguaStore((s) => s.patchConfig);
   const setActiveTab = useKuguaStore((s) => s.setActiveTab);
 
-  const [mapMode, setMapMode] = useState<'live' | '24h'>('live');
   const [calloutBusy, setCalloutBusy] = useState<'idle' | 'loading' | 'done'>('idle');
 
   const sensors = useSensors(
@@ -114,6 +113,7 @@ export function DashboardPage({ timeRange }: { timeRange: TimeRange }) {
   const mem = status?.memory;
   const totalBytes = Math.max(1, mem?.total_physical_bytes ?? 1);
   const usedBytes = mem?.used_physical_bytes ?? 0;
+  const availableBytes = mem?.available_physical_bytes ?? Math.max(0, totalBytes - usedBytes);
   const loadPct = mem?.memory_load_percent ?? 0;
   const standbyBytes = Math.round(usedBytes * 0.30);
   const usedGib = usedBytes / GIB;
@@ -236,44 +236,46 @@ export function DashboardPage({ timeRange }: { timeRange: TimeRange }) {
 
   return (
     <div className="space-y-3.5">
-      {/* Main 2-Column Quarra Labs Architectural Grid */}
+      {/* Main 2-Column Precision Carbon / Swiss Paper Architectural Grid */}
       <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
-        {/* LEFT COLUMN (7/12): Topology Dot-Matrix Map + Fleet Dot-Matrix Histogram */}
+        {/* LEFT COLUMN (7/12): Local PC Resource Overview + Dot-Matrix Memory Histogram */}
         <div className="flex flex-col gap-3.5 xl:col-span-7">
-          {/* Top Hero: Backfill Map Equivalent -> Live Memory & Process Topology */}
+          {/* Top Hero: Authentic Local Memory Pool, Drives & Top Consumers */}
           <section className="qc-panel p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-[12.5px]">
-                <MapIcon className="h-3.5 w-3.5 text-[var(--ink-3)]" />
+                <Cpu className="h-3.5 w-3.5 text-[var(--ink-3)]" />
                 <span className="font-semibold text-[var(--ink-1)]">
-                  {isZh ? '实时调度拓扑' : 'Reclaim Topology'}
+                  {isZh ? '实时内存池与存储健康' : 'Memory Pool & Storage Health'}
                 </span>
                 <span className="text-[var(--ink-3)]">
                   {isZh
-                    ? `物理内存 · ${formatBytes(standbyBytes)} 待机缓存可释放`
-                    : `Physical RAM · ${formatBytes(standbyBytes)} standby reclaimable`}
+                    ? `${usedGib.toFixed(1)} / ${totalGib.toFixed(0)} GiB · ${formatBytes(standbyBytes)} 待机可清`
+                    : `${usedGib.toFixed(1)} / ${totalGib.toFixed(0)} GiB · ${formatBytes(standbyBytes)} reclaimable`}
                 </span>
               </div>
 
-              <SegmentedTabs<'live' | '24h'>
-                id="topo-mode"
-                size="sm"
-                value={mapMode}
-                onChange={setMapMode}
-                options={[
-                  { value: 'live', label: 'Live' },
-                  { value: '24h', label: '24h' },
-                ]}
-              />
+              <span className="qc-badge qc-badge-accent font-mono">
+                {config?.memory.mode === 'deep'
+                  ? isZh
+                    ? '深度 Standby'
+                    : 'Deep Purge'
+                  : isZh
+                    ? '温和守护中'
+                    : 'Gentle Guard'}
+              </span>
             </div>
 
-            <TopologyMatrixMap
+            <SystemResourceOverview
               usedBytes={usedBytes}
               totalBytes={totalBytes}
+              availableBytes={availableBytes}
               standbyBytes={standbyBytes}
               vramBytes={vramBytes}
+              drives={drives}
               topProcesses={topProcesses}
               shadowCount={shadows.length}
+              etwActive={Boolean(status?.etw_active)}
               isZh={isZh}
               onNavigate={setActiveTab}
             />
