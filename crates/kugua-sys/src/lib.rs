@@ -281,3 +281,15 @@ impl BackgroundIoGuard {
         }
     }
 }
+
+/// Applies native Windows 11 rounded corners and immersive dark/light DWM frame attributes.
+pub fn apply_win11_frameless_dwm(hwnd_raw: isize, dark_mode: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        win::handles::apply_win11_frameless_dwm(hwnd_raw, dark_mode);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (hwnd_raw, dark_mode);
+    }
+}

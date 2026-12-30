@@ -1,6 +1,6 @@
 export type Language = 'zh_cn' | 'en_us';
 export type UiMode = 'simple' | 'expert';
-export type UiTheme = 'light' | 'dark';
+export type UiTheme = 'light' | 'dark' | 'jade';
 export type GlassMode = 'refract' | 'lite';
 export type ScanIntensity = 'quiet' | 'balanced' | 'turbo';
 export type RiskLevel = 'safe' | 'review' | 'protected';

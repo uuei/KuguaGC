@@ -24,6 +24,7 @@ pub enum UiTheme {
     #[default]
     Light,
     Dark,
+    Jade,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

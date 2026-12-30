@@ -91,6 +91,11 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
     }
 
     let window = wb.build(&event_loop)?;
+    let initial_dark = initial_cfg.theme == kugua_domain::types::UiTheme::Dark;
+    {
+        use tao::platform::windows::WindowExtWindows;
+        kugua_sys::apply_win11_frameless_dwm(window.hwnd(), initial_dark);
+    }
 
     let tray_proxy = proxy.clone();
     let mut tray = NativeTray::new(
@@ -104,8 +109,14 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
     let ipc_ctrl = Arc::clone(&controller);
     let ipc_proxy = proxy.clone();
 
+    let initial_bg = match initial_cfg.theme {
+        kugua_domain::types::UiTheme::Dark => (9, 9, 11, 255),
+        kugua_domain::types::UiTheme::Jade => (243, 244, 240, 255),
+        kugua_domain::types::UiTheme::Light => (247, 247, 249, 255),
+    };
+
     let webview = WebViewBuilder::new()
-        .with_background_color((235, 242, 252, 255))
+        .with_background_color(initial_bg)
         .with_custom_protocol("kuguagc".into(), |_webview_id, request| {
             let path = request.uri().path();
             match resolve_asset(path) {
@@ -149,6 +160,20 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
         })
         .build(&window)?;
 
+    let exit_app_cleanly = |window: &tao::window::Window,
+                            tray: &mut Option<NativeTray>,
+                            controller: &Arc<GuiController>,
+                            control_flow: &mut ControlFlow| {
+        window.set_visible(false);
+        // Drop the tray icon immediately so Windows removes it cleanly (no ghost tray icon).
+        let _ = tray.take();
+        // Restore managed EcoQoS / suspended processes and cancel scans with a strict 1.2s bound.
+        controller.shutdown_bounded(std::time::Duration::from_millis(1200));
+        *control_flow = ControlFlow::Exit;
+        // Explicitly terminate so WebView2 COM / detached worker threads can never pin KuguaGC.exe alive.
+        std::process::exit(0);
+    };
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
@@ -157,12 +182,9 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if tray.as_ref().is_some_and(NativeTray::is_real_tray) {
-                    window.set_visible(false);
-                } else {
-                    controller.shutdown();
-                    *control_flow = ControlFlow::Exit;
-                }
+                // OS-level WM_CLOSE (e.g., taskbar right-click -> Close or Alt+F4) exits cleanly;
+                // clicking the in-app close button still sends `close_to_tray` to stay resident.
+                exit_app_cleanly(&window, &mut tray, &controller, control_flow);
             }
             Event::UserEvent(UserEvent::EvalJs(script)) => {
                 let _ = webview.evaluate_script(&script);
@@ -177,21 +199,28 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
                 "toggle_maximize" => {
                     window.set_maximized(!window.is_maximized());
                 }
+                "theme_dark" => {
+                    use tao::platform::windows::WindowExtWindows;
+                    kugua_sys::apply_win11_frameless_dwm(window.hwnd(), true);
+                }
+                "theme_light" => {
+                    use tao::platform::windows::WindowExtWindows;
+                    kugua_sys::apply_win11_frameless_dwm(window.hwnd(), false);
+                }
                 "close_to_tray" => {
                     if tray.as_ref().is_some_and(NativeTray::is_real_tray) {
                         window.set_visible(false);
                     } else {
-                        controller.shutdown();
-                        *control_flow = ControlFlow::Exit;
+                        exit_app_cleanly(&window, &mut tray, &controller, control_flow);
                     }
                 }
                 "exit_and_restore" => {
-                    controller.shutdown();
-                    *control_flow = ControlFlow::Exit;
+                    exit_app_cleanly(&window, &mut tray, &controller, control_flow);
                 }
                 _ => {}
             },
             Event::UserEvent(UserEvent::TrayWake) => {
+                let mut should_exit = false;
                 if let Some(ref mut t) = tray {
                     while let Some(act) = t.poll_action() {
                         match act {
@@ -214,23 +243,28 @@ pub fn run(backend: BackendBridge, start_minimized: bool) -> anyhow::Result<()> 
                                     .dispatch(IpcCommand::SetEcoQoSEnabled(next));
                             }
                             TrayAction::ExitAndRestore => {
-                                controller.shutdown();
-                                *control_flow = ControlFlow::Exit;
+                                should_exit = true;
+                                break;
                             }
                         }
                     }
-                    // Refresh tray tooltip & language dynamically
-                    let cfg = controller.current_config();
-                    t.set_language(cfg.language);
-                    if let IpcResult::Status(st) =
-                        controller.backend().dispatch(IpcCommand::GetStatus)
-                    {
-                        t.update_tooltip(
-                            st.memory.memory_load_percent,
-                            st.shadow_process_count,
-                            cfg.language,
-                        );
+                    if !should_exit {
+                        // Refresh tray tooltip & language dynamically
+                        let cfg = controller.current_config();
+                        t.set_language(cfg.language);
+                        if let IpcResult::Status(st) =
+                            controller.backend().dispatch(IpcCommand::GetStatus)
+                        {
+                            t.update_tooltip(
+                                st.memory.memory_load_percent,
+                                st.shadow_process_count,
+                                cfg.language,
+                            );
+                        }
                     }
+                }
+                if should_exit {
+                    exit_app_cleanly(&window, &mut tray, &controller, control_flow);
                 }
             }
             _ => {}

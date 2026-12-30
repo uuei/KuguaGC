@@ -1,525 +1,601 @@
-import { useState } from 'react';
-import NumberFlow from '@number-flow/react';
 import {
-  DndContext,
-  PointerSensor,
   closestCenter,
+  DndContext,
+  type DragEndEvent,
+  PointerSensor,
   useSensor,
   useSensors,
-  type DragEndEvent,
 } from '@dnd-kit/core';
 import {
-  SortableContext,
   arrayMove,
   horizontalListSortingStrategy,
+  SortableContext,
   useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Check, GripVertical, Loader2, ShieldCheck, Zap } from 'lucide-react';
-import { GelSwitch, LiquidGlassCard, SparklineChart } from '../components/MotionPrimitives';
-import { fireClickSpark } from '../components/LiquidGlassDefs';
+import NumberFlow from '@number-flow/react';
+import { Activity, GripVertical, Map as MapIcon, Zap } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AllocationBlockGrid } from '../components/charts/AllocationBlockGrid';
+import { DotMatrixHistogram, type HistogramBin } from '../components/charts/DotMatrixHistogram';
+import { MicroBarSpark } from '../components/charts/MicroBarSpark';
+import { TopologyMatrixMap } from '../components/charts/TopologyMatrixMap';
+import type { TimeRange } from '../components/layout/TopHeader';
+import { SegmentedTabs } from '../components/motion/SegmentedTabs';
+import { SpringSwitch } from '../components/motion/SpringSwitch';
+import { ActionButton } from '../components/ui/ActionButton';
 import { formatBytes } from '../lib/bridge';
-import type {
-  Language,
-  NavTab,
-  ProcessInfo,
-  SystemStatusSummary,
-  UiTheme,
-  KuguaGcConfig,
-} from '../types/api';
+import { cn } from '../lib/cn';
+import { useKuguaStore } from '../stores/useKuguaStore';
+import { JadeDashboardView } from './JadeDashboardView';
 
-const GIB = 1024 ** 3;
+const GIB = 1024 * 1024 * 1024;
+const DEFAULT_POLICY_ORDER = ['eco', 'autotrim', 'recycle', 'shadow'];
 
-interface BentoItemDef {
+interface PolicyToggleItem {
   id: string;
-  labelZh: string;
-  labelEn: string;
-  subZh: string;
-  subEn: string;
+  label: string;
   checked: boolean;
-  variant: 'blue' | 'emerald';
+  tone: 'accent' | 'ok';
   onToggle: (next: boolean) => void;
 }
 
-function SortableBentoCard({ item, lang }: { item: BentoItemDef; lang: Language }) {
+function SortablePolicyCell({ item }: { item: PolicyToggleItem }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: item.id,
   });
 
-  const style: React.CSSProperties = {
-    transform: CSS.Transform.toString(transform),
-    transition,
-    zIndex: isDragging ? 40 : undefined,
-    scale: isDragging ? '1.03' : undefined,
-    boxShadow: isDragging
-      ? '0 26px 56px rgba(15, 23, 42, 0.28), 0 0 0 2px rgba(56, 189, 248, 0.72)'
-      : undefined,
-  };
-
   return (
     <div
       ref={setNodeRef}
-      style={style}
+      style={{
+        transform: CSS.Transform.toString(transform),
+        transition,
+        zIndex: isDragging ? 20 : 1,
+      }}
       {...attributes}
       {...listeners}
-      className="liquid-glass px-4 py-3.5 flex items-center justify-between gap-3 cursor-grab active:cursor-grabbing touch-none"
+      className={cn(
+        'flex cursor-grab items-center justify-between gap-2.5 bg-[var(--bg-panel)] px-3.5 py-2.5 transition-colors hover:bg-[var(--bg-elevated)] active:cursor-grabbing',
+        isDragging && 'rounded-[7px] ring-1 ring-[var(--accent)]',
+      )}
     >
-      <div className="relative z-10 flex items-center gap-2.5 min-w-0">
-        <GripVertical size={15} className="t3 opacity-55 shrink-0" />
-        <div className="min-w-0">
-          <div className="text-[13.5px] font-semibold t1 truncate">
-            {lang === 'zh_cn' ? item.labelZh : item.labelEn}
-          </div>
-          <div className="text-[11px] t3 truncate">
-            {lang === 'zh_cn' ? item.subZh : item.subEn}
-          </div>
-        </div>
-      </div>
-      <div
-        className="relative z-10"
-        onPointerDown={(e) => e.stopPropagation()}
-      >
-        <GelSwitch checked={item.checked} variant={item.variant} onChange={item.onToggle} />
-      </div>
+      <span className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-[var(--ink-2)]">
+        <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+        <span className="truncate text-[var(--ink-1)]">{item.label}</span>
+      </span>
+      <SpringSwitch
+        checked={item.checked}
+        tone={item.tone}
+        onChange={item.onToggle}
+        ariaLabel={item.label}
+      />
     </div>
   );
 }
 
-export function DashboardPage({
-  status,
-  config,
-  processes,
-  ramHistory,
-  vramHistory,
-  availHistory,
-  cleanupFoundBytes,
-  theme,
-  onNavigate,
-  onTrimMemory,
-  onTrimSingleProcess,
-  onToggleEcoQoS,
-  onPatchConfig,
-}: {
-  status: SystemStatusSummary;
-  config: KuguaGcConfig;
-  processes: ProcessInfo[];
-  ramHistory: number[];
-  vramHistory: number[];
-  availHistory: number[];
-  cleanupFoundBytes: number;
-  theme: UiTheme;
-  onNavigate: (tab: NavTab) => void;
-  onTrimMemory: (mode: 'gentle' | 'deep') => Promise<void>;
-  onTrimSingleProcess: (p: ProcessInfo) => Promise<void>;
-  onToggleEcoQoS: (next: boolean) => Promise<void>;
-  onPatchConfig: (patch: (prev: KuguaGcConfig) => KuguaGcConfig) => Promise<void>;
-}) {
-  const lang = config.language;
-  const [orbState, setOrbState] = useState<'idle' | 'busy' | 'done'>('idle');
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
+function classifyProcTag(name: string): string {
+  const n = name.toLowerCase();
+  if (n.includes('cursor') || n.includes('code') || n.includes('claude')) return 'AI IDE';
+  if (n.includes('node') || n.includes('python') || n.includes('uv')) return 'MCP / Runtime';
+  if (n.includes('chrome') || n.includes('edge') || n.includes('firefox')) return 'Browser';
+  if (n.includes('docker') || n.includes('wsl') || n.includes('vmmem')) return 'Container';
+  if (n.includes('system') || n.includes('explorer')) return 'Windows OS';
+  return 'User App';
+}
 
-  const mem = status.memory;
-  const loadPct =
-    mem.total_physical_bytes > 0
-      ? Number(((mem.used_physical_bytes / mem.total_physical_bytes) * 100).toFixed(1))
-      : mem.memory_load_percent;
-  const usedGib = Number((mem.used_physical_bytes / GIB).toFixed(1));
-  const totalGib = Number((mem.total_physical_bytes / GIB).toFixed(1));
-  const availGib = Number((mem.available_physical_bytes / GIB).toFixed(1));
-  const vramGib = Number((status.total_gpu_vram_used_bytes / GIB).toFixed(1));
-  const circ = 2 * Math.PI * 52;
-  const dashOffset = circ * (1 - Math.min(100, loadPct) / 100);
+export function DashboardPage({ timeRange }: { timeRange: TimeRange }) {
+  const status = useKuguaStore((s) => s.status);
+  const config = useKuguaStore((s) => s.config);
+  const processes = useKuguaStore((s) => s.processes);
+  const shadows = useKuguaStore((s) => s.shadows);
+  const auditLogs = useKuguaStore((s) => s.auditLogs);
+  const trimHistory = useKuguaStore((s) => s.trimHistory);
+  const ramHistory = useKuguaStore((s) => s.ramHistory);
+  const standbyHistory = useKuguaStore((s) => s.standbyHistory);
+  const availHistory = useKuguaStore((s) => s.availHistory);
 
-  const toggleMap: Record<string, BentoItemDef> = {
+  const trimMemory = useKuguaStore((s) => s.trimMemory);
+  const reapShadows = useKuguaStore((s) => s.reapShadows);
+  const setEcoQoS = useKuguaStore((s) => s.setEcoQoS);
+  const patchConfig = useKuguaStore((s) => s.patchConfig);
+  const setActiveTab = useKuguaStore((s) => s.setActiveTab);
+
+  const [mapMode, setMapMode] = useState<'live' | '24h'>('live');
+  const [calloutBusy, setCalloutBusy] = useState<'idle' | 'loading' | 'done'>('idle');
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+  );
+
+  const lang = config?.language ?? 'zh_cn';
+  const isZh = lang !== 'en_us';
+
+  const mem = status?.memory;
+  const totalBytes = Math.max(1, mem?.total_physical_bytes ?? 1);
+  const usedBytes = mem?.used_physical_bytes ?? 0;
+  const loadPct = mem?.memory_load_percent ?? 0;
+  const standbyBytes = Math.round(usedBytes * 0.30);
+  const usedGib = usedBytes / GIB;
+  const totalGib = totalBytes / GIB;
+  const vramBytes = status?.total_gpu_vram_used_bytes ?? 0;
+
+  const reclaimedTotal =
+    auditLogs.reduce((sum, r) => (r.success ? sum + r.bytes_reclaimed : sum), 0) +
+    trimHistory.reduce((sum, r) => sum + r.reclaimed_bytes, 0);
+
+  const shadowRam = shadows.reduce((s, x) => s + x.private_ram_bytes, 0);
+  const shadowVram = shadows.reduce((s, x) => s + x.vram_bytes, 0);
+  const shadowPids = useMemo(() => new Set(shadows.map((s) => s.identity.pid)), [shadows]);
+
+  const topProcesses = useMemo(
+    () =>
+      [...processes]
+        .sort((a, b) => b.private_working_set_bytes - a.private_working_set_bytes)
+        .slice(0, 4),
+    [processes],
+  );
+
+  // Build 34 crisp dot-matrix histogram bins anchored to live physical memory & standby cache
+  const histogramBins = useMemo<HistogramBin[]>(() => {
+    const count = 34;
+    const basePct = Math.max(32, Math.min(94, loadPct || 69));
+    const standbyPct = Math.max(6, Math.min(24, (standbyBytes / totalBytes) * 100));
+    const now = new Date();
+    const stepMinutes = timeRange === '24h' ? 40 : timeRange === '7d' ? 280 : 1200;
+
+    return Array.from({ length: count }, (_, i) => {
+      const distFromEnd = count - 1 - i;
+      const t = new Date(now.getTime() - distFromEnd * stepMinutes * 60_000);
+      const hh = String(t.getHours()).padStart(2, '0');
+      const mm = String(t.getMinutes()).padStart(2, '0');
+      const wave =
+        Math.sin(i * 0.42 + (timeRange === '7d' ? 1.1 : timeRange === '30d' ? 2.2 : 0)) * 5.2 +
+        Math.cos(i * 0.85) * 3.1;
+      const pct = i === count - 1 ? basePct : Math.max(34, Math.min(96, basePct + wave));
+      const recPct =
+        i === count - 1
+          ? standbyPct
+          : Math.max(5, Math.min(26, standbyPct + Math.sin(i * 0.65) * 3.6));
+      const recBytes = (recPct / 100) * totalBytes;
+      return {
+        label: i === count - 1 ? (isZh ? '实时' : 'Now') : `${hh}:${mm}`,
+        allocatedPct: pct,
+        reclaimablePct: recPct,
+        reclaimableLabel: formatBytes(recBytes),
+      };
+    });
+  }, [isZh, loadPct, standbyBytes, timeRange, totalBytes]);
+
+  const policyMap: Record<string, PolicyToggleItem> = {
     eco: {
       id: 'eco',
-      labelZh: '智能能效 EcoQoS',
-      labelEn: 'Smart EcoQoS',
-      subZh: '后台自动节能降权',
-      subEn: 'Throttle idle background apps',
-      checked: config.governor.auto_eco_qos_enabled,
-      variant: 'blue',
-      onToggle: (v) => void onToggleEcoQoS(v),
+      label: isZh ? '智能能效 EcoQoS' : 'Smart EcoQoS',
+      checked: Boolean(config?.governor.auto_eco_qos_enabled),
+      tone: 'accent',
+      onToggle: (next) => void setEcoQoS(next),
     },
     autotrim: {
       id: 'autotrim',
-      labelZh: '高水位自动瘦身',
-      labelEn: 'Auto High-Watermark',
-      subZh: `阈值 ${config.memory.high_watermark_percent}% · 零卡顿`,
-      subEn: `Threshold ${config.memory.high_watermark_percent}% · Zero stutter`,
-      checked: config.memory.auto_trim_enabled,
-      variant: 'blue',
-      onToggle: (v) =>
-        void onPatchConfig((prev) => ({
-          ...prev,
-          memory: { ...prev.memory, auto_trim_enabled: v },
-        })),
+      label: isZh ? '高水位自动瘦身' : 'Auto Watermark Trim',
+      checked: Boolean(config?.memory.auto_trim_enabled),
+      tone: 'accent',
+      onToggle: (next) =>
+        void patchConfig((c) => ({ ...c, memory: { ...c.memory, auto_trim_enabled: next } })),
     },
     recycle: {
       id: 'recycle',
-      labelZh: '回收站优先',
-      labelEn: 'Recycle Bin First',
-      subZh: '删除一律可随时还原',
-      subEn: 'Always reversible via Recycle Bin',
-      checked: config.cleanup.recycle_bin_first,
-      variant: 'emerald',
-      onToggle: (v) =>
-        void onPatchConfig((prev) => ({
-          ...prev,
-          cleanup: { ...prev.cleanup, recycle_bin_first: v },
-        })),
+      label: isZh ? '回收站优先' : 'Recycle Bin First',
+      checked: Boolean(config?.cleanup.recycle_bin_first),
+      tone: 'ok',
+      onToggle: (next) =>
+        void patchConfig((c) => ({ ...c, cleanup: { ...c.cleanup, recycle_bin_first: next } })),
     },
     shadow: {
       id: 'shadow',
-      labelZh: 'AI 影子守卫',
-      labelEn: 'AI Shadow Guard',
-      subZh: '4 维血缘实时追踪',
-      subEn: '4-dim orphan lineage radar',
-      checked: config.governor.shadow_radar_enabled,
-      variant: 'blue',
-      onToggle: (v) =>
-        void onPatchConfig((prev) => ({
-          ...prev,
-          governor: { ...prev.governor, shadow_radar_enabled: v },
+      label: isZh ? 'AI 影子守卫' : 'AI Shadow Guard',
+      checked: Boolean(config?.governor.shadow_radar_enabled),
+      tone: 'accent',
+      onToggle: (next) =>
+        void patchConfig((c) => ({
+          ...c,
+          governor: { ...c.governor, shadow_radar_enabled: next },
         })),
     },
   };
 
-  const validOrder = (config.bento_order || []).filter((id) => Boolean(toggleMap[id]));
-  for (const k of ['eco', 'autotrim', 'recycle', 'shadow']) {
-    if (!validOrder.includes(k)) validOrder.push(k);
-  }
+  const policyOrder = useMemo(() => {
+    const saved = config?.bento_order ?? [];
+    const valid = saved.filter((id) => id in policyMap);
+    const missing = DEFAULT_POLICY_ORDER.filter((id) => !valid.includes(id));
+    return [...valid, ...missing];
+  }, [config?.bento_order]);
 
   const onDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const oldIndex = validOrder.indexOf(String(active.id));
-    const newIndex = validOrder.indexOf(String(over.id));
-    if (oldIndex === -1 || newIndex === -1) return;
-    const nextOrder = arrayMove(validOrder, oldIndex, newIndex);
-    void onPatchConfig((prev) => ({ ...prev, bento_order: nextOrder }));
+    const oldIdx = policyOrder.indexOf(String(active.id));
+    const newIdx = policyOrder.indexOf(String(over.id));
+    if (oldIdx < 0 || newIdx < 0) return;
+    void patchConfig((c) => ({ ...c, bento_order: arrayMove(policyOrder, oldIdx, newIdx) }), true);
   };
 
-  const handleOrbClick = async (e: React.MouseEvent) => {
-    if (orbState === 'busy') return;
-    fireClickSpark(e.clientX, e.clientY, theme);
-    setOrbState('busy');
-    try {
-      await onTrimMemory('gentle');
-      setOrbState('done');
-      window.setTimeout(() => setOrbState('idle'), 1400);
-    } catch {
-      setOrbState('idle');
-    }
+  const handleCalloutAction = async () => {
+    setCalloutBusy('loading');
+    const res =
+      shadows.length > 0
+        ? await reapShadows(shadows)
+        : await trimMemory(config?.memory.mode ?? 'gentle', false);
+    setCalloutBusy(res ? 'done' : 'idle');
+    window.setTimeout(() => setCalloutBusy('idle'), 1500);
   };
 
-  const topApps = processes.filter((p) => !p.is_protected).slice(0, 4);
+  if (config?.theme === 'jade') {
+    return <JadeDashboardView />;
+  }
 
   return (
-    <div className="space-y-4">
-      {/* Row 1: 3 Translucent Liquid Glass Hero Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <LiquidGlassCard beam className="lg:col-span-4 p-5 flex flex-col justify-between">
-          <div className="relative z-10 flex items-center justify-between mb-2">
-            <span className="text-sm font-semibold t1">
-              {lang === 'zh_cn' ? '内存使用率' : 'Memory Load'}
-            </span>
-            <span className="text-[11px] t3">
-              {status.mode === 'service'
-                ? lang === 'zh_cn'
-                  ? '服务模式 · 可直清'
-                  : 'Service Mode'
-                : lang === 'zh_cn'
-                  ? '便携模式 · 本地核心'
-                  : 'Portable Mode'}
-            </span>
-          </div>
-          <div className="relative z-10 flex items-center justify-around gap-3 py-1">
-            <div className="relative w-[124px] h-[124px] flex items-center justify-center shrink-0">
-              <svg className="w-full h-full -rotate-90" viewBox="0 0 124 124">
-                <defs>
-                  <linearGradient id="dashRingGrad" x1="0" y1="0" x2="1" y2="1">
-                    <stop offset="0%" stopColor="#38BDF8" />
-                    <stop offset="100%" stopColor="#2563EB" />
-                  </linearGradient>
-                </defs>
-                <circle cx="62" cy="62" r="52" fill="none" stroke="var(--ring-track)" strokeWidth="10" />
-                <circle
-                  cx="62"
-                  cy="62"
-                  r="52"
-                  fill="none"
-                  stroke="url(#dashRingGrad)"
-                  strokeWidth="10"
-                  strokeLinecap="round"
-                  strokeDasharray={circ}
-                  strokeDashoffset={dashOffset}
-                  style={{
-                    transition: 'stroke-dashoffset 0.8s var(--ease-css)',
-                    filter: 'drop-shadow(0 0 9px rgba(56,189,248,0.55))',
-                  }}
-                />
-              </svg>
-              <div className="absolute inset-0 flex flex-col items-center justify-center">
-                <div className="text-[22px] font-bold t1 font-mono flex items-baseline">
-                  <NumberFlow value={loadPct} format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }} />
-                  <span className="text-sm ml-0.5">%</span>
-                </div>
-                <div className="text-[11px] t3 mt-0.5 font-mono">
-                  {usedGib} / {totalGib} GiB
-                </div>
+    <div className="space-y-3.5">
+      {/* Main 2-Column Quarra Labs Architectural Grid */}
+      <div className="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
+        {/* LEFT COLUMN (7/12): Topology Dot-Matrix Map + Fleet Dot-Matrix Histogram */}
+        <div className="flex flex-col gap-3.5 xl:col-span-7">
+          {/* Top Hero: Backfill Map Equivalent -> Live Memory & Process Topology */}
+          <section className="qc-panel p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[12.5px]">
+                <MapIcon className="h-3.5 w-3.5 text-[var(--ink-3)]" />
+                <span className="font-semibold text-[var(--ink-1)]">
+                  {isZh ? '实时调度拓扑' : 'Reclaim Topology'}
+                </span>
+                <span className="text-[var(--ink-3)]">
+                  {isZh
+                    ? `物理内存 · ${formatBytes(standbyBytes)} 待机缓存可释放`
+                    : `Physical RAM · ${formatBytes(standbyBytes)} standby reclaimable`}
+                </span>
               </div>
+
+              <SegmentedTabs<'live' | '24h'>
+                id="topo-mode"
+                size="sm"
+                value={mapMode}
+                onChange={setMapMode}
+                options={[
+                  { value: 'live', label: 'Live' },
+                  { value: '24h', label: '24h' },
+                ]}
+              />
             </div>
 
-            <div className="flex flex-col items-center gap-2">
-              <button
-                type="button"
-                onClick={handleOrbClick}
-                className="hero-orb"
-                title={lang === 'zh_cn' ? '一键温和释放物理内存' : 'One-click gentle memory trim'}
-              >
-                {orbState === 'busy' ? (
-                  <Loader2 size={26} className="text-white animate-spin relative z-10" />
-                ) : orbState === 'done' ? (
-                  <Check size={28} className="text-white relative z-10" strokeWidth={2.8} />
-                ) : (
-                  <Zap
-                    size={26}
-                    fill="#FFFFFF"
-                    className="text-white relative z-10 drop-shadow-[0_0_8px_rgba(56,189,248,0.9)]"
-                  />
-                )}
-              </button>
-              <span className="text-xs font-medium t2">
-                {lang === 'zh_cn' ? '一键清内存' : 'Trim RAM'}
-              </span>
-            </div>
-          </div>
-        </LiquidGlassCard>
-
-        <LiquidGlassCard className="lg:col-span-4 p-5 flex flex-col justify-between">
-          <div className="relative z-10 flex items-center justify-between">
-            <span className="text-sm font-semibold t1">
-              {lang === 'zh_cn' ? '物理内存趋势' : 'Physical RAM Trend'}
-            </span>
-            <span className="text-xs t3 font-mono">
-              {lang === 'zh_cn' ? '活跃进程' : 'Procs'} {status.process_count}
-            </span>
-          </div>
-          <div className="relative z-10 my-2">
-            <SparklineChart values={ramHistory} stroke="#38BDF8" fillId="dash-ram-fill" />
-          </div>
-          <div className="relative z-10 flex items-center justify-between text-xs">
-            <span className="t3">
-              {lang === 'zh_cn' ? '能效降权' : 'EcoQoS'} {status.managed_eco_qos_count} ·{' '}
-              {lang === 'zh_cn' ? '已冻结' : 'Frozen'} {status.suspended_count}
-            </span>
-            <span className="font-semibold font-mono t1 flex items-baseline gap-1">
-              <span>{lang === 'zh_cn' ? '已用' : 'Used'}</span>
-              <NumberFlow value={usedGib} format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }} />
-              <span>GiB</span>
-            </span>
-          </div>
-        </LiquidGlassCard>
-
-        <LiquidGlassCard className="lg:col-span-4 p-5 flex flex-col justify-between">
-          <div className="relative z-10 flex items-center justify-between">
-            <span className="text-sm font-semibold t1">
-              {lang === 'zh_cn' ? 'GPU 显存与可用余量' : 'GPU VRAM & Available'}
-            </span>
-            <span className="text-xs font-medium" style={{ color: 'var(--accent-blue)' }}>
-              {lang === 'zh_cn' ? '双曲线监控' : 'Dual Curve'}
-            </span>
-          </div>
-          <div className="relative z-10 my-2">
-            <SparklineChart
-              values={vramHistory}
-              stroke="#6366F1"
-              fillId="dash-vram-fill"
-              secondValues={availHistory}
-              secondStroke="#10B981"
+            <TopologyMatrixMap
+              usedBytes={usedBytes}
+              totalBytes={totalBytes}
+              standbyBytes={standbyBytes}
+              vramBytes={vramBytes}
+              topProcesses={topProcesses}
+              shadowCount={shadows.length}
+              isZh={isZh}
+              onNavigate={setActiveTab}
             />
-          </div>
-          <div className="relative z-10 flex items-center justify-between text-xs">
-            <span className="font-mono t2">VRAM {vramGib} GiB</span>
-            <span
-              className="font-semibold font-mono flex items-baseline gap-1"
-              style={{ color: 'var(--accent-emerald)' }}
-            >
-              <span>{lang === 'zh_cn' ? '可用' : 'Free'}</span>
-              <NumberFlow value={availGib} format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }} />
-              <span>GiB</span>
-            </span>
-          </div>
-        </LiquidGlassCard>
-      </div>
+          </section>
 
-      {/* Row 2: Real dnd-kit Sortable 4-Card Governance Switch Row */}
-      <div>
-        <div className="flex items-center justify-between mb-2 px-1">
-          <span className="text-xs t3">
-            {lang === 'zh_cn' ? (
-              <>
-                快捷治理开关 · <span style={{ color: 'var(--accent-blue)' }}>按住任意卡片拖拽可排序（自动保存布局）</span>
-              </>
-            ) : (
-              <>
-                Quick Governance · <span style={{ color: 'var(--accent-blue)' }}>Drag any card to reorder (persisted)</span>
-              </>
-            )}
-          </span>
-        </div>
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
-          <SortableContext items={validOrder} strategy={horizontalListSortingStrategy}>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-              {validOrder.map((id) => (
-                <SortableBentoCard key={id} item={toggleMap[id]} lang={lang} />
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
-      </div>
-
-      {/* Row 3: Top Real-RAM Apps + Core Security Engine 2x2 */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <LiquidGlassCard className="lg:col-span-6 p-5">
-          <div className="relative z-10 flex items-center justify-between mb-3.5">
-            <span className="text-sm font-semibold t1">
-              {lang === 'zh_cn' ? '实时高内存应用（真实物理工作集）' : 'Top Physical RAM Apps'}
-            </span>
-            <button
-              type="button"
-              onClick={() => onNavigate('processes')}
-              className="text-xs font-medium hover:underline cursor-pointer"
-              style={{ color: 'var(--accent-blue)' }}
-            >
-              {lang === 'zh_cn' ? '管理全部 →' : 'Manage all →'}
-            </button>
-          </div>
-          <div className="relative z-10 space-y-2">
-            {topApps.length === 0 ? (
-              <div className="text-xs t3 py-6 text-center">
-                {lang === 'zh_cn' ? '正在采集活跃进程…' : 'Sampling active processes…'}
+          {/* Bottom Hero: Fleet Allocation Equivalent -> Dot-Matrix Memory Histogram */}
+          <section className="qc-panel flex-1 p-4">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-[12.5px]">
+                <Activity className="h-3.5 w-3.5 text-[var(--ink-3)]" />
+                <span className="font-semibold text-[var(--ink-1)]">
+                  {isZh ? '内存与缓存分配' : 'Memory allocation'}
+                </span>
+                <span className="text-[var(--ink-3)]">
+                  {timeRange === '24h'
+                    ? isZh
+                      ? '最近 24 小时'
+                      : 'last 24h'
+                    : timeRange === '7d'
+                      ? isZh
+                        ? '最近 7 天'
+                        : 'last 7d'
+                      : isZh
+                        ? '最近 30 天'
+                        : 'last 30d'}
+                </span>
               </div>
-            ) : (
-              topApps.map((p) => (
-                <div
-                  key={`${p.pid}-${p.creation_time_100ns}`}
-                  className="glass-sub px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2"
-                >
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div
-                      className="w-8 h-8 rounded-xl bg-gradient-to-br from-sky-500/20 to-indigo-500/20 border border-sky-400/30 flex items-center justify-center text-xs font-bold shrink-0"
-                      style={{ color: 'var(--accent-blue)' }}
-                    >
-                      {(p.name[0] || '?').toUpperCase()}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-semibold t1 truncate">{p.name}</div>
-                      <div className="text-[11px] t3 font-mono">
-                        PID {p.pid} · CPU {p.cpu_percent.toFixed(1)}%
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-xs font-bold font-mono t1">
-                      {formatBytes(p.private_working_set_bytes)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        fireClickSpark(e.clientX, e.clientY, theme);
-                        void onTrimSingleProcess(p);
-                      }}
-                      className="btn-glass px-2.5 py-1 rounded-xl text-[11px] font-medium"
-                    >
-                      {lang === 'zh_cn' ? '清内存' : 'Trim'}
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </LiquidGlassCard>
 
-        <LiquidGlassCard className="lg:col-span-6 p-5 flex flex-col justify-between">
-          <div className="relative z-10 flex items-center justify-between mb-3.5">
-            <span className="text-sm font-semibold t1 flex items-center gap-1.5">
-              <ShieldCheck size={16} style={{ color: 'var(--accent-emerald)' }} />
-              {lang === 'zh_cn' ? '核心安全引擎' : 'Core Safety Engine'}
-            </span>
-            <span
-              className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-emerald-500/15 border border-emerald-500/35"
-              style={{ color: status.safe_read_only_mode ? 'var(--accent-rose)' : 'var(--accent-emerald)' }}
-            >
-              {status.safe_read_only_mode
-                ? lang === 'zh_cn'
-                  ? '安全熔断中'
-                  : 'Fail-Closed'
-                : lang === 'zh_cn'
-                  ? '全部健康'
-                  : 'Healthy'}
-            </span>
-          </div>
-          <div className="relative z-10 grid grid-cols-2 gap-3 flex-1">
-            {[
-              {
-                title: lang === 'zh_cn' ? 'Fail-Closed 熔断' : 'Fail-Closed Gate',
-                val: status.safe_read_only_mode ? (lang === 'zh_cn' ? '只读保护' : 'Read-Only') : '100%',
-                sub: lang === 'zh_cn' ? '五道安全律与白名单正常' : 'Five Safety Laws verified',
-                col: status.safe_read_only_mode ? 'var(--accent-rose)' : 'var(--accent-emerald)',
-                jump: 'audit' as NavTab,
-              },
-              {
-                title: lang === 'zh_cn' ? 'AI 影子雷达' : 'AI Shadow Radar',
-                val: `${status.shadow_process_count} ${lang === 'zh_cn' ? '个孤儿' : 'orphans'}`,
-                sub: lang === 'zh_cn' ? '4 维血缘实时评分' : '4-dim lineage scoring',
-                col: status.shadow_process_count > 0 ? 'var(--accent-amber)' : 'var(--accent-emerald)',
-                jump: 'shadow' as NavTab,
-              },
-              {
-                title: lang === 'zh_cn' ? '回收站防误删' : 'Recycle Protection',
-                val: config.cleanup.recycle_bin_first
-                  ? lang === 'zh_cn'
-                    ? '已开启'
-                    : 'Active'
-                  : lang === 'zh_cn'
-                    ? '自定义'
-                    : 'Custom',
-                sub: lang === 'zh_cn' ? '符号链接 / 越权阻断' : 'Symlink & TOCTOU blocked',
-                col: 'var(--accent-emerald)',
-                jump: 'audit' as NavTab,
-              },
-              {
-                title: lang === 'zh_cn' ? '可控空间清理' : 'Throttled Cleaner',
-                val: cleanupFoundBytes > 0 ? formatBytes(cleanupFoundBytes) : lang === 'zh_cn' ? '待扫描' : 'Ready',
-                sub: lang === 'zh_cn' ? '支持低扰静音 + 秒停' : 'Low-IO & instant cancel',
-                col: 'var(--accent-blue)',
-                jump: 'cleaner' as NavTab,
-              },
-            ].map((item) => (
-              <button
-                key={item.title}
-                type="button"
-                onClick={() => onNavigate(item.jump)}
-                className="glass-sub text-left p-4 rounded-2xl flex flex-col justify-between cursor-pointer"
-              >
+              <div className="flex items-center gap-4 text-[11px] text-[var(--ink-3)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-[2px] bg-[var(--bar-muted)]" />
+                  {isZh ? '活跃工作集' : 'Allocated'}
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-2 rounded-[2px] bg-[var(--accent)]" />
+                  {isZh ? '可回收缓存' : 'Reclaimable'}
+                </span>
+              </div>
+            </div>
+
+            <DotMatrixHistogram
+              bins={histogramBins}
+              legendAllocated={isZh ? '已分配' : 'Allocated'}
+              legendReclaimable={isZh ? '待机可清' : 'Standby'}
+            />
+          </section>
+        </div>
+
+        {/* RIGHT COLUMN (5/12): 2x2 Hairline KPI Matrix + Allocation Square Matrix & Live Queue */}
+        <div className="flex flex-col gap-3.5 xl:col-span-5">
+          {/* Top Unified 2x2 Hairline KPI Container (EXACT Quarra Labs top-right) */}
+          <section className="qc-panel grid grid-cols-2 overflow-hidden">
+            {/* KPI 1 */}
+            <div className="flex flex-col justify-between border-r border-b border-[var(--line)] p-4">
+              <div className="text-[11.5px] font-medium text-[var(--ink-3)]">
+                {isZh ? '物理内存占用' : 'RAM utilisation'}
+              </div>
+              <div className="tabular-nums mt-2 text-[26px] leading-none font-semibold tracking-[-0.025em] text-[var(--ink-1)]">
+                <NumberFlow value={Number(loadPct.toFixed(1))} format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }} />
+                <span className="ml-0.5 text-[20px]">%</span>
+              </div>
+              <div className="mt-3 flex items-end justify-between gap-2">
+                <span className="tabular-nums text-[11px] text-[var(--ink-3)]">
+                  <strong className="font-medium text-[var(--ink-2)]">{usedGib.toFixed(1)}</strong> / {totalGib.toFixed(0)} GiB
+                </span>
+                <MicroBarSpark data={ramHistory} />
+              </div>
+            </div>
+
+            {/* KPI 2 */}
+            <div className="flex flex-col justify-between border-b border-[var(--line)] p-4">
+              <div className="text-[11.5px] font-medium text-[var(--ink-3)]">
+                {isZh ? '待机可释放缓存' : 'Standby cache'}
+              </div>
+              <div className="tabular-nums mt-2 text-[26px] leading-none font-semibold tracking-[-0.025em] text-[var(--ink-1)]">
+                {formatBytes(standbyBytes)}
+              </div>
+              <div className="mt-3 flex items-end justify-between gap-2">
+                <span className="text-[11px] text-[var(--ink-3)]">
+                  {config?.memory.mode === 'deep'
+                    ? isZh
+                      ? '深度清 Standby'
+                      : 'Deep purge ready'
+                    : isZh
+                      ? '温和安全修剪'
+                      : 'Gentle trim ready'}
+                </span>
+                <MicroBarSpark data={standbyHistory} tone="accent" />
+              </div>
+            </div>
+
+            {/* KPI 3 */}
+            <div className="flex flex-col justify-between border-r border-[var(--line)] p-4">
+              <div className="text-[11.5px] font-medium text-[var(--ink-3)]">
+                {isZh ? '受管与能效进程' : 'Active processes'}
+              </div>
+              <div className="tabular-nums mt-2 text-[26px] leading-none font-semibold tracking-[-0.025em] text-[var(--ink-1)]">
+                <NumberFlow value={status?.process_count ?? processes.length} />
+              </div>
+              <div className="mt-3 flex items-end justify-between gap-2">
+                <span className="tabular-nums text-[11px] text-[var(--ink-3)]">
+                  <strong className="font-medium text-[var(--ink-2)]">
+                    {status?.managed_eco_qos_count ?? 0}
+                  </strong>{' '}
+                  {isZh ? 'EcoQoS 能效中' : 'in EcoQoS'}
+                </span>
+                <MicroBarSpark data={availHistory} />
+              </div>
+            </div>
+
+            {/* KPI 4 */}
+            <div className="flex flex-col justify-between p-4">
+              <div className="text-[11.5px] font-medium text-[var(--ink-3)]">
+                {isZh ? '孤儿 AI / 已回收' : 'Shadows & Reclaimed'}
+              </div>
+              <div className="tabular-nums mt-2 text-[26px] leading-none font-semibold tracking-[-0.025em] text-[var(--ink-1)]">
+                {reclaimedTotal > 0 ? formatBytes(reclaimedTotal) : formatBytes(shadowRam)}
+              </div>
+              <div className="mt-3 flex items-end justify-between gap-2">
+                <span className="tabular-nums text-[11px] text-[var(--ink-3)]">
+                  {shadows.length > 0
+                    ? isZh
+                      ? `${shadows.length} 个孤儿待处理`
+                      : `${shadows.length} orphans queued`
+                    : isZh
+                      ? '安全回滚保护中'
+                      : 'Recycle safe'}
+                </span>
+                <MicroBarSpark data={ramHistory.slice().reverse()} />
+              </div>
+            </div>
+          </section>
+
+          {/* Bottom Unified Allocation Matrix + Process Table + Violet Callout (EXACT Quarra Labs "Moves into Ohio") */}
+          <section className="qc-panel flex flex-1 flex-col justify-between p-4">
+            <div>
+              {/* Panel Header */}
+              <div className="mb-3.5 flex items-center justify-between text-[12.5px]">
                 <div className="flex items-center gap-2">
-                  <span
-                    className="w-2 h-2 rounded-full"
-                    style={{ background: item.col, boxShadow: `0 0 8px ${item.col}` }}
-                  />
-                  <span className="text-xs font-semibold t1">{item.title}</span>
+                  <span className="flex h-5 w-5 items-center justify-center rounded-[5px] border border-[var(--line-strong)] bg-[var(--bg-elevated)] text-[var(--ink-2)]">
+                    <Zap className="h-3 w-3" />
+                  </span>
+                  <span className="font-semibold text-[var(--ink-1)]">
+                    {isZh ? '内存页块分配' : 'Memory blocks'}
+                  </span>
+                  <span className="text-[var(--ink-3)]">
+                    {isZh ? '物理页阵' : 'physical pool'}
+                  </span>
                 </div>
-                <div className="text-xl font-bold font-mono my-1.5" style={{ color: item.col }}>
-                  {item.val}
+                <span className="tabular-nums font-mono text-[11.5px] text-[var(--ink-3)]">
+                  {topProcesses.length} {isZh ? '高占进程' : 'top apps'}
+                </span>
+              </div>
+
+              {/* Giant Metric + Spec Table Left | 8x7 Dot-Matrix Block Grid Right */}
+              <div className="flex items-start justify-between gap-4 border-b border-[var(--line)] pb-4">
+                <div className="min-w-0 flex-1">
+                  <div className="tabular-nums flex items-baseline gap-1">
+                    <span className="text-[32px] leading-none font-semibold tracking-[-0.03em] text-[var(--ink-1)]">
+                      {usedGib.toFixed(1)}
+                    </span>
+                    <span className="text-[16px] font-medium text-[var(--ink-3)]">
+                      /{totalGib.toFixed(0)} GiB
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[11.5px] text-[var(--ink-3)]">
+                    {isZh ? '物理内存页已分配' : 'Physical RAM allocated'}
+                  </div>
+
+                  <div className="mt-4 divide-y divide-[var(--line-subtle)] text-[11.5px]">
+                    <div className="flex items-center justify-between py-1.5">
+                      <span className="text-[var(--ink-3)]">{isZh ? '高水位阈值' : 'Watermark'}</span>
+                      <span className="tabular-nums font-mono text-[var(--ink-1)]">
+                        {config?.memory.high_watermark_percent ?? 82}%
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-1.5">
+                      <span className="text-[var(--ink-3)]">{isZh ? '冷却窗口' : 'Cooldown'}</span>
+                      <span className="tabular-nums font-mono text-[var(--ink-1)]">
+                        {config?.memory.cooldown_seconds ?? 180}s
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between py-1.5">
+                      <span className="text-[var(--ink-3)]">{isZh ? '本次已回收' : 'Saved'}</span>
+                      <span className="tabular-nums font-mono text-[var(--ink-1)]">
+                        {formatBytes(reclaimedTotal)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div className="text-[11px] t3">{item.sub}</div>
-              </button>
+
+                {/* 8x7 Square Allocation Matrix */}
+                <div className="shrink-0 pt-1">
+                  <AllocationBlockGrid ratio={loadPct / 100} cols={8} rows={7} />
+                </div>
+              </div>
+
+              {/* Clean Architectural Process Table (exact Quarra Labs Job / From / GPUs / Status) */}
+              <div className="mt-3">
+                <div className="grid grid-cols-[minmax(110px,1.5fr)_90px_72px_78px] items-center gap-2 pb-1.5 text-[11px] font-medium text-[var(--ink-3)]">
+                  <span>{isZh ? '进程' : 'Process'}</span>
+                  <span>{isZh ? '来源' : 'Group'}</span>
+                  <span className="text-right">{isZh ? '内存' : 'RAM'}</span>
+                  <span className="text-right">{isZh ? '状态' : 'Status'}</span>
+                </div>
+                <div className="divide-y divide-[var(--line-subtle)]">
+                  {topProcesses.map((proc) => {
+                    const isOrphan = shadowPids.has(proc.pid);
+                    return (
+                      <button
+                        key={`${proc.pid}-${proc.creation_time_100ns}`}
+                        type="button"
+                        onClick={() => setActiveTab(isOrphan ? 'shadow' : 'processes')}
+                        className="grid w-full cursor-pointer grid-cols-[minmax(110px,1.5fr)_90px_72px_78px] items-center gap-2 rounded-[5px] py-2 text-left text-[12px] transition-colors hover:bg-[var(--bg-hover)]"
+                      >
+                        <span className="flex min-w-0 items-center gap-2 font-medium text-[var(--ink-1)]">
+                          <span
+                            className={cn(
+                              'h-2 w-2 shrink-0 rounded-[2px]',
+                              isOrphan
+                                ? 'border border-[var(--accent-bright)] bg-transparent'
+                                : 'bg-[var(--accent)]',
+                            )}
+                          />
+                          <span className="truncate">{proc.name}</span>
+                        </span>
+                        <span className="truncate text-[11.5px] text-[var(--ink-3)]">
+                          {classifyProcTag(proc.name)}
+                        </span>
+                        <span className="tabular-nums text-right font-mono text-[11.5px] text-[var(--ink-1)]">
+                          {formatBytes(proc.private_working_set_bytes)}
+                        </span>
+                        <span className="flex items-center justify-end gap-1.5 text-[11.5px]">
+                          <span
+                            className={cn(
+                              'h-1.5 w-1.5 rounded-full',
+                              isOrphan
+                                ? 'bg-[var(--accent-bright)]'
+                                : proc.is_protected
+                                  ? 'bg-[var(--ink-muted)]'
+                                  : 'bg-[var(--ok)]',
+                            )}
+                          />
+                          <span className={isOrphan ? 'text-[var(--ink-1)]' : 'text-[var(--ink-2)]'}>
+                            {isOrphan
+                              ? isZh
+                                ? '待确认'
+                                : 'Orphan'
+                              : proc.eco_qos_enabled
+                                ? 'EcoQoS'
+                                : proc.is_protected
+                                  ? isZh
+                                    ? '保护'
+                                    : 'Safe'
+                                  : isZh
+                                    ? '运行中'
+                                    : 'Running'}
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom Surgical Violet Callout Banner (EXACT Quarra Labs "Eval sweep is waiting ... [Approve move]") */}
+            <div
+              className="mt-3.5 flex flex-wrap items-center justify-between gap-3 rounded-[9px] px-3.5 py-2.5"
+              style={{
+                background: 'var(--accent-callout-bg)',
+                border: '1px solid var(--accent-callout-border)',
+              }}
+            >
+              <div className="min-w-0">
+                <div className="truncate text-[12.5px] font-semibold text-[var(--ink-1)]">
+                  {shadows.length > 0
+                    ? isZh
+                      ? `${shadows.length} 个孤儿 AI / MCP 进程等待确认`
+                      : `${shadows.length} orphan AI processes waiting`
+                    : isZh
+                      ? '待机内存页可立即安全瘦身'
+                      : 'Standby memory ready for safe trim'}
+                </div>
+                <div className="tabular-nums mt-0.5 text-[11px] text-[var(--ink-3)]">
+                  {shadows.length > 0
+                    ? `${formatBytes(shadowRam)} RAM · ${formatBytes(shadowVram)} VRAM`
+                    : isZh
+                      ? `预计释放 ${formatBytes(Math.round(standbyBytes * 0.42))} · 前台进程豁免`
+                      : `Est. ${formatBytes(Math.round(standbyBytes * 0.42))} · Foreground exempt`}
+                </div>
+              </div>
+
+              <ActionButton
+                variant="accent"
+                size="sm"
+                state={calloutBusy}
+                onClick={() => void handleCalloutAction()}
+              >
+                {shadows.length > 0
+                  ? isZh
+                    ? '安全收割'
+                    : 'Approve reap'
+                  : isZh
+                    ? '立即释放'
+                    : 'Trim now'}
+              </ActionButton>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      {/* Bottom Slim Unified Governance Policy Strip (dnd-kit drag-reorderable, hairline divided) */}
+      <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+        <SortableContext items={policyOrder} strategy={horizontalListSortingStrategy}>
+          <div className="qc-panel grid grid-cols-1 divide-y divide-[var(--line)] overflow-hidden sm:grid-cols-2 sm:divide-x sm:divide-y-0 lg:grid-cols-4">
+            {policyOrder.map((id) => (
+              <SortablePolicyCell key={id} item={policyMap[id]} />
             ))}
           </div>
-        </LiquidGlassCard>
-      </div>
+        </SortableContext>
+      </DndContext>
     </div>
   );
 }

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 rust-version = "1.82"
 authors = ["uuei"]
@@ -52,6 +52,7 @@ muda = "0.15"
 png = "0.17"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Authorization",

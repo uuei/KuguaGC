@@ -330,15 +330,19 @@ pub fn start_kernel_process_etw(
     }
 
     let handle_val = trace_handle.Value;
+    let closed_once = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_closed = std::sync::Arc::clone(&closed_once);
     let worker_res = std::thread::Builder::new()
         .name("kugua-etw-consumer".to_string())
         .spawn(move || {
             let _keep_name = logger_name;
             let h = PROCESSTRACE_HANDLE { Value: handle_val };
-            // SAFETY: Blocks until session is stopped via ControlTraceW; then closes trace cleanly.
+            // SAFETY: Blocks until session is stopped or CloseTrace wakes ProcessTrace.
             unsafe {
                 ProcessTrace(&h, 1, ptr::null(), ptr::null());
-                CloseTrace(h);
+                if !worker_closed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    CloseTrace(h);
+                }
             }
         });
 
@@ -350,7 +354,9 @@ pub fn start_kernel_process_etw(
             }
             // SAFETY: Clean up opened trace handle & session when thread spawn fails.
             unsafe {
-                CloseTrace(PROCESSTRACE_HANDLE { Value: handle_val });
+                if !closed_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                    CloseTrace(PROCESSTRACE_HANDLE { Value: handle_val });
+                }
             }
             stop_existing_session(&session_wide);
             return Err(err.into());
@@ -359,10 +365,16 @@ pub fn start_kernel_process_etw(
 
     let stop_wide = session_wide;
     Ok(Some(ProcessStreamHandle::new(move || {
-        stop_existing_session(&stop_wide);
-        let _ = worker.join();
         if let Ok(mut guard) = sender_slot().lock() {
             *guard = None;
         }
+        stop_existing_session(&stop_wide);
+        // SAFETY: Documented Win32 mechanism to immediately wake a blocking real-time ProcessTrace.
+        unsafe {
+            if !closed_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                CloseTrace(PROCESSTRACE_HANDLE { Value: handle_val });
+            }
+        }
+        let _ = worker.join();
     })))
 }

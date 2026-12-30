@@ -1,0 +1,485 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   KuguaGC Precision Carbon Design System (v4)
+   Inspired by Quarra Labs / Linear / Raycast architectural infrastructure UI:
+   - Zero AI blue-cyan aurora gradients, zero neon glow halos, zero puffy bubbles
+   - True matte obsidian carbon (#09090B) + 1px precision hairlines (#1E1E26)
+   - Single surgical electric violet accent (#8B7CFF) + stark monochrome contrast
+   - Equally restrained matte alabaster Light Mode (#FAFAFB / #FFFFFF)
+   ============================================================================ */
+
+@layer base {
+  :root,
+  [data-theme="dark"] {
+    color-scheme: dark;
+
+    /* Core Surfaces (Pure Carbon - Zero Blue Tint) */
+    --bg-canvas: #09090b;
+    --bg-sidebar: #0b0b0e;
+    --bg-panel: #0f0f13;
+    --bg-elevated: #14141a;
+    --bg-hover: #191921;
+    --bg-active: #1c1c25;
+    --active-ink: #f4f4f6;
+    --bg-input: #111116;
+    --bg-code: #0b0b0f;
+    --bg-track: #1e1e26;
+
+    /* Crisp 1px Architectural Hairlines */
+    --line: #1e1e26;
+    --line-strong: #2c2c38;
+    --line-subtle: #16161d;
+
+    /* Typography Hierarchy */
+    --ink-1: #f4f4f6;
+    --ink-2: #a1a1af;
+    --ink-3: #6c6c7a;
+    --ink-muted: #50505d;
+
+    /* Single Surgical Violet Accent (Quarra Labs Periwinkle) */
+    --accent: #8b7cff;
+    --accent-bright: #a698ff;
+    --accent-dim: rgba(139, 124, 255, 0.12);
+    --accent-border: rgba(139, 124, 255, 0.34);
+    --accent-callout-bg: #141224;
+    --accent-callout-border: #2a254d;
+
+    /* Stark Primary CTA (White on Dark) */
+    --cta-bg: #f4f4f6;
+    --cta-bg-hover: #ffffff;
+    --cta-ink: #09090b;
+
+    /* Restrained Semantic Statuses */
+    --ok: #22c55e;
+    --ok-dim: rgba(34, 197, 94, 0.12);
+    --ok-border: rgba(34, 197, 94, 0.28);
+
+    --warn: #f59e0b;
+    --warn-dim: rgba(245, 158, 11, 0.12);
+    --warn-border: rgba(245, 158, 11, 0.30);
+
+    --danger: #ef4444;
+    --danger-dim: rgba(239, 68, 68, 0.12);
+    --danger-border: rgba(239, 68, 68, 0.30);
+
+    /* Dot Matrix & Chart Neutral */
+    --dot-dim: #252530;
+    --bar-muted: #454552;
+    --bar-muted-hi: #646476;
+
+    /* Motion Curve */
+    --ease-liquid: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+
+    /* Matte Alabaster Swiss Paper (Zero Pastel Blue Slop) */
+    --bg-canvas: #f7f7f9;
+    --bg-sidebar: #f1f1f4;
+    --bg-panel: #ffffff;
+    --bg-elevated: #fafafc;
+    --bg-hover: #f1f1f5;
+    --bg-active: #e9e9f0;
+    --active-ink: #111116;
+    --bg-input: #f6f6f9;
+    --bg-code: #f2f2f6;
+    --bg-track: #e4e4ec;
+
+    --line: #e3e3eb;
+    --line-strong: #cfcfe0;
+    --line-subtle: #ededf3;
+
+    --ink-1: #111116;
+    --ink-2: #525260;
+    --ink-3: #767687;
+    --ink-muted: #9898a8;
+
+    --accent: #6c5ce7;
+    --accent-bright: #5b4bdb;
+    --accent-dim: rgba(108, 92, 231, 0.10);
+    --accent-border: rgba(108, 92, 231, 0.30);
+    --accent-callout-bg: #f4f2ff;
+    --accent-callout-border: #d8d2ff;
+
+    /* Stark Primary CTA (Matte Black on Light) */
+    --cta-bg: #111116;
+    --cta-bg-hover: #22222b;
+    --cta-ink: #ffffff;
+
+    --ok: #16a34a;
+    --ok-dim: rgba(22, 163, 74, 0.10);
+    --ok-border: rgba(22, 163, 74, 0.25);
+
+    --warn: #d97706;
+    --warn-dim: rgba(217, 119, 6, 0.10);
+    --warn-border: rgba(217, 119, 6, 0.28);
+
+    --danger: #dc2626;
+    --danger-dim: rgba(220, 38, 38, 0.10);
+    --danger-border: rgba(220, 38, 38, 0.26);
+
+    --dot-dim: #d8d8e3;
+    --bar-muted: #c8c8d6;
+    --bar-muted-hi: #9e9eb2;
+
+    --ease-liquid: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* ==========================================================================
+     Theme 3: Jade Studio (1:1 Pixel-Sampled from 1.mp4)
+     Warm Porcelain Sage (#F3F4F0) + Ceramic White (#FCFCFA) +
+     Deep Pine (#122722) + Botanical Emerald (#0D9173) + Persimmon (#EB723F)
+     ========================================================================== */
+  [data-theme="jade"] {
+    color-scheme: light;
+
+    --bg-canvas: #f2f4f0;
+    --bg-sidebar: #ebeee9;
+    --bg-panel: #fcfcfa;
+    --bg-elevated: #f5f7f4;
+    --bg-hover: #edf1ec;
+    --bg-active: #122722;
+    --active-ink: #fcfcfa;
+    --bg-input: #f6f8f5;
+    --bg-code: #eef2ee;
+    --bg-track: #d7dfdc;
+
+    --line: rgba(18, 39, 34, 0.08);
+    --line-strong: rgba(18, 39, 34, 0.14);
+    --line-subtle: rgba(18, 39, 34, 0.055);
+
+    --ink-1: #122722;
+    --ink-2: #485d56;
+    --ink-3: #7c9089;
+    --ink-muted: #9baba5;
+
+    --accent: #0d9173;
+    --accent-bright: #0a7b60;
+    --accent-dim: rgba(13, 145, 115, 0.11);
+    --accent-border: rgba(13, 145, 115, 0.28);
+    --accent-callout-bg: #132d27;
+    --accent-callout-border: #1e4239;
+
+    /* High-contrast Deep Pine CTA (matches 1.mp4 Copy button & active nav pill) */
+    --cta-bg: #122722;
+    --cta-bg-hover: #1b3831;
+    --cta-ink: #fcfcfa;
+
+    --ok: #0d9173;
+    --ok-dim: rgba(13, 145, 115, 0.12);
+    --ok-border: rgba(13, 145, 115, 0.30);
+
+    --warn: #eb723f;
+    --warn-dim: rgba(235, 114, 63, 0.12);
+    --warn-border: rgba(235, 114, 63, 0.32);
+
+    --danger: #e5493a;
+    --danger-dim: rgba(229, 73, 58, 0.11);
+    --danger-border: rgba(229, 73, 58, 0.28);
+
+    --dot-dim: #cdd8d3;
+    --bar-muted: #b9c5c0;
+    --bar-muted-hi: #0d9173;
+
+    /* Jade Studio physical ceramic card shadow */
+    --jade-shadow: 0 12px 30px -10px rgba(18, 39, 34, 0.09), 0 2px 6px rgba(18, 39, 34, 0.04);
+    --jade-shadow-lift: 0 22px 42px -12px rgba(18, 39, 34, 0.18), 0 4px 12px rgba(18, 39, 34, 0.06);
+
+    --ease-liquid: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--line);
+  }
+
+  html,
+  body,
+  #root {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    color: var(--ink-1);
+    font-family: 'Inter', 'Segoe UI Variable Text', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    user-select: none;
+  }
+
+  input,
+  textarea,
+  code,
+  pre,
+  .selectable {
+    user-select: text;
+  }
+
+  .font-mono {
+    font-family: 'JetBrains Mono', 'Cascadia Code', 'Fira Code', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--line-strong);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--ink-muted);
+  }
+}
+
+/* ============================================================================
+   Architectural Panel, Control & Badge Primitives (@layer components)
+   ============================================================================ */
+
+@layer components {
+  /* Primary Precision Panel (matte surface + crisp 1px border, zero neon glow) */
+  .qc-panel {
+    position: relative;
+    background: var(--bg-panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    transition: border-color 180ms var(--ease-liquid), background 180ms var(--ease-liquid);
+  }
+
+  .qc-panel-interactive:hover {
+    border-color: var(--line-strong);
+  }
+
+  [data-theme="jade"] .qc-panel {
+    border-radius: 20px;
+    border-color: rgba(255, 255, 255, 0.72);
+    box-shadow: var(--jade-shadow);
+  }
+
+  [data-theme="jade"] .qc-inset {
+    border-radius: 14px;
+  }
+
+  [data-theme="jade"] .qc-btn {
+    border-radius: 9999px;
+  }
+
+  .qc-inset {
+    background: var(--bg-elevated);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+  }
+
+  /* Subtle tactile hover sheen ONLY when refraction mode is on (barely visible graphite specular) */
+  .qc-specular {
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* Buttons — Crisp Architectural Controls */
+  .qc-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 12.5px;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background 160ms var(--ease-liquid),
+      border-color 160ms var(--ease-liquid),
+      color 160ms var(--ease-liquid),
+      transform 140ms var(--ease-liquid),
+      opacity 140ms ease;
+  }
+
+  .qc-btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+
+  /* Stark High-Contrast Primary CTA (matches Quarra Labs "New job") */
+  .qc-btn-stark {
+    background: var(--cta-bg);
+    color: var(--cta-ink);
+    border: 1px solid transparent;
+  }
+  .qc-btn-stark:hover {
+    background: var(--cta-bg-hover);
+  }
+
+  /* Surgical Accent Action CTA (Violet in Carbon/Paper, Emerald in Jade Studio) */
+  .qc-btn-accent {
+    background: var(--accent);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+  .qc-btn-accent:hover {
+    background: var(--accent-bright);
+  }
+
+  /* Ghost / Architectural Secondary Button */
+  .qc-btn-subtle {
+    background: var(--bg-elevated);
+    color: var(--ink-1);
+    border: 1px solid var(--line-strong);
+  }
+  .qc-btn-subtle:hover {
+    background: var(--bg-hover);
+    border-color: var(--ink-muted);
+  }
+
+  /* Warning / Danger Restrained Button */
+  .qc-btn-warn {
+    background: var(--warn-dim);
+    color: var(--warn);
+    border: 1px solid var(--warn-border);
+  }
+  .qc-btn-warn:hover {
+    background: rgba(245, 158, 11, 0.18);
+  }
+
+  .qc-btn-danger {
+    background: var(--danger-dim);
+    color: var(--danger);
+    border: 1px solid var(--danger-border);
+  }
+  .qc-btn-danger:hover {
+    background: rgba(239, 68, 68, 0.20);
+  }
+
+  /* Restrained Micro Badges */
+  .qc-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .qc-badge-neutral {
+    background: var(--bg-elevated);
+    border-color: var(--line);
+    color: var(--ink-2);
+  }
+  .qc-badge-accent {
+    background: var(--accent-dim);
+    border-color: var(--accent-border);
+    color: var(--accent-bright);
+  }
+  .qc-badge-ok {
+    background: var(--ok-dim);
+    border-color: var(--ok-border);
+    color: var(--ok);
+  }
+  .qc-badge-warn {
+    background: var(--warn-dim);
+    border-color: var(--warn-border);
+    color: var(--warn);
+  }
+  .qc-badge-danger {
+    background: var(--danger-dim);
+    border-color: var(--danger-border);
+    color: var(--danger);
+  }
+
+  /* Precision Inputs & Range Sliders */
+  .qc-input {
+    width: 100%;
+    border-radius: 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--line);
+    color: var(--ink-1);
+    font-size: 12.5px;
+    outline: none;
+    transition: border-color 150ms ease;
+  }
+  .qc-input::placeholder {
+    color: var(--ink-muted);
+  }
+  .qc-input:focus {
+    border-color: var(--accent);
+  }
+
+  .qc-range {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 4px;
+    border-radius: 999px;
+    outline: none;
+    cursor: pointer;
+    background: var(--bg-track);
+  }
+  .qc-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--ink-1);
+    border: 2px solid var(--accent);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    transition: transform 140ms var(--ease-liquid);
+  }
+  .qc-range::-webkit-slider-thumb:hover {
+    transform: scale(1.15);
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Subtle Scan Shimmer */
+  @keyframes qc-shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(240%); }
+  }
+  .qc-shimmer {
+    position: relative;
+    overflow: hidden;
+  }
+  .qc-shimmer::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 40%;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+    animation: qc-shimmer 1.5s ease-in-out infinite;
+  }
+
+  @keyframes qc-radar-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  .qc-radar-spin {
+    transform-origin: center;
+    animation: qc-radar-spin 7.5s linear infinite;
+  }
+
+  @keyframes qc-pulse {
+    0% { transform: scale(0.9); opacity: 0.72; }
+    100% { transform: scale(2.1); opacity: 0; }
+  }
+  .qc-pulse {
+    transform-origin: center;
+    animation: qc-pulse 2.2s ease-out infinite;
+  }
+}

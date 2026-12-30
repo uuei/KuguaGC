@@ -484,3 +484,35 @@ impl Drop for WinBackgroundIoGuard {
         }
     }
 }
+
+/// Applies native Windows 11 DWM rounded window corners (`DWMWCP_ROUND`) and synchronizes
+/// `DWMWA_USE_IMMERSIVE_DARK_MODE` on a frameless top-level `HWND`. Gracefully no-ops on Win10.
+pub fn apply_win11_frameless_dwm(hwnd_raw: isize, dark_mode: bool) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
+    };
+
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as windows_sys::Win32::Foundation::HWND;
+    let corner_pref: u32 = DWMWCP_ROUND as u32;
+    let dark_val: i32 = i32::from(dark_mode);
+
+    // SAFETY: Valid top-level HWND passed from tao; stack scalars match exact attribute sizes.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const corner_pref).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark_val).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}

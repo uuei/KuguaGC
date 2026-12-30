@@ -1,753 +1,590 @@
-import { useEffect, useState } from 'react';
-import NumberFlow from '@number-flow/react';
 import {
   AlertTriangle,
-  CheckCircle2,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Download,
   ExternalLink,
   FolderPlus,
   Loader2,
-  Moon,
+  Minus,
   Plus,
   RefreshCw,
-  Save,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
-  Sun,
   X,
 } from 'lucide-react';
-import { BezierEditor } from '../components/BezierEditor';
-import { GelSwitch, LiquidGlassCard, SegmentedControl } from '../components/MotionPrimitives';
-import { fireClickSpark } from '../components/LiquidGlassDefs';
-import { backend, formatBytes } from '../lib/bridge';
-import { getStrings } from '../lib/i18n';
-import type {
-  GlassMode,
-  Language,
-  ScanIntensity,
-  SystemStatusSummary,
-  UiMode,
-  UiTheme,
-  UpdateStatePayload,
-  KuguaGcConfig,
-} from '../types/api';
+import { useState } from 'react';
+import { LiveDotEasingCard } from '../components/kinetic/LiveDotEasingCard';
+import { BezierEditor } from '../components/motion/BezierEditor';
+import { SegmentedTabs } from '../components/motion/SegmentedTabs';
+import { SpringSwitch } from '../components/motion/SpringSwitch';
+import { ActionButton } from '../components/ui/ActionButton';
+import { formatBytes } from '../lib/bridge';
+import { useKuguaStore } from '../stores/useKuguaStore';
+import type { Language, ScanIntensity, UiMode, UiTheme } from '../types/api';
 
-const REPO_URL = 'https://github.com/uuei/KuguaGC';
+export function SettingsPage() {
+  const status = useKuguaStore((s) => s.status);
+  const config = useKuguaStore((s) => s.config);
+  const updateState = useKuguaStore((s) => s.updateState);
 
-export function SettingsPage({
-  status,
-  config,
-  updateState,
-  onSaveConfig,
-  onRecoverFailClosed,
-  onCheckUpdates,
-  onDownloadAndInstallUpdate,
-  onCancelUpdateDownload,
-  onOpenReleaseUrl,
-  onLivePreviewPatch,
-}: {
-  status: SystemStatusSummary;
-  config: KuguaGcConfig;
-  updateState: UpdateStatePayload;
-  onSaveConfig: (next: KuguaGcConfig) => Promise<void>;
-  onRecoverFailClosed: (next: KuguaGcConfig) => Promise<void>;
-  onCheckUpdates: () => Promise<void>;
-  onDownloadAndInstallUpdate: () => Promise<void>;
-  onCancelUpdateDownload: () => Promise<void>;
-  onOpenReleaseUrl: (url: string) => Promise<void>;
-  onLivePreviewPatch: (patch: Partial<Pick<KuguaGcConfig, 'theme' | 'glass_mode' | 'bezier_easing' | 'language'>>) => void;
-}) {
-  const [draft, setDraft] = useState<KuguaGcConfig>(config);
-  const [newProc, setNewProc] = useState('');
-  const [newPath, setNewPath] = useState('');
-  const [newRoot, setNewRoot] = useState('');
-  const [saving, setSaving] = useState(false);
+  const patchConfig = useKuguaStore((s) => s.patchConfig);
+  const saveConfig = useKuguaStore((s) => s.saveConfig);
+  const recoverFailClosed = useKuguaStore((s) => s.recoverFailClosed);
+  const pickFolder = useKuguaStore((s) => s.pickFolder);
+  const checkUpdates = useKuguaStore((s) => s.checkUpdates);
+  const downloadAndInstallUpdate = useKuguaStore((s) => s.downloadAndInstallUpdate);
+  const cancelUpdateDownload = useKuguaStore((s) => s.cancelUpdateDownload);
+  const openReleaseUrl = useKuguaStore((s) => s.openReleaseUrl);
 
-  useEffect(() => {
-    setDraft(config);
-  }, [config]);
+  const [newWhitelist, setNewWhitelist] = useState('');
+  const [saveState, setSaveState] = useState<'idle' | 'loading' | 'done'>('idle');
+  const [bezierOpen, setBezierOpen] = useState(false);
 
-  const lang = draft.language;
-  const s = getStrings(lang);
+  if (!config) return null;
 
-  const updateImmediate = (updater: (prev: KuguaGcConfig) => KuguaGcConfig) => {
-    setDraft((prev) => {
-      const next = updater(prev);
-      onLivePreviewPatch({
-        theme: next.theme,
-        glass_mode: next.glass_mode,
-        bezier_easing: next.bezier_easing,
-        language: next.language,
-      });
-      void onSaveConfig(next);
-      return next;
-    });
+  const lang = config.language;
+  const isZh = lang !== 'en_us';
+  const bezier = config.bezier_easing;
+  const threshold = config.memory.high_watermark_percent;
+  const cooldown = config.memory.cooldown_seconds;
+  const thresholdPct = ((threshold - 55) / 40) * 100;
+
+  const handleSaveAll = async () => {
+    setSaveState('loading');
+    await saveConfig(config);
+    setSaveState('done');
+    window.setTimeout(() => setSaveState('idle'), 1400);
   };
 
-  const handleSaveAll = async (e: React.MouseEvent) => {
-    fireClickSpark(e.clientX, e.clientY, draft.theme);
-    setSaving(true);
-    try {
-      await onSaveConfig(draft);
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const pickInto = async (target: 'excluded' | 'root') => {
-    try {
-      const res = await backend.pickFolder(
-        lang === 'zh_cn' ? '选择文件夹路径' : 'Select Folder',
-      );
-      if (!res.path) return;
-      if (target === 'excluded') {
-        if (!draft.whitelist.excluded_paths.includes(res.path)) {
-          setDraft((prev) => ({
-            ...prev,
-            whitelist: {
-              ...prev.whitelist,
-              excluded_paths: [...prev.whitelist.excluded_paths, res.path!],
-            },
-          }));
-        }
-      } else if (!draft.cleanup.project_scan_roots.includes(res.path)) {
-        setDraft((prev) => ({
-          ...prev,
-          cleanup: {
-            ...prev.cleanup,
-            project_scan_roots: [...prev.cleanup.project_scan_roots, res.path!],
-          },
+  const handleAddWhitelist = () => {
+    const val = newWhitelist.trim();
+    if (!val) return;
+    if (val.includes('\\') || val.includes('/')) {
+      if (!config.whitelist.excluded_paths.includes(val)) {
+        void patchConfig((c) => ({
+          ...c,
+          whitelist: { ...c.whitelist, excluded_paths: [...c.whitelist.excluded_paths, val] },
         }));
       }
-    } catch {
-      // fallback to manual input
+    } else if (!config.whitelist.excluded_processes.some((x) => x.toLowerCase() === val.toLowerCase())) {
+      void patchConfig((c) => ({
+        ...c,
+        whitelist: {
+          ...c.whitelist,
+          excluded_processes: [...c.whitelist.excluded_processes, val],
+        },
+      }));
+    }
+    setNewWhitelist('');
+  };
+
+  const handleAddScanRoot = async () => {
+    const picked = await pickFolder(isZh ? '添加项目扫描根目录' : 'Add Project Scan Root');
+    if (!picked) return;
+    if (!config.cleanup.project_scan_roots.includes(picked)) {
+      void patchConfig((c) => ({
+        ...c,
+        cleanup: {
+          ...c.cleanup,
+          project_scan_roots: [...c.cleanup.project_scan_roots, picked],
+        },
+      }));
     }
   };
 
   return (
-    <div className="space-y-4">
-      {/* Fail-Closed Recovery Alert */}
-      {status.safe_read_only_mode && (
-        <LiquidGlassCard className="p-4 border-rose-500/45 flex flex-wrap items-center justify-between gap-3">
-          <div className="relative z-10 flex items-center gap-3">
-            <AlertTriangle size={20} style={{ color: 'var(--accent-rose)' }} />
-            <div>
-              <div className="text-sm font-bold" style={{ color: 'var(--accent-rose)' }}>
-                {lang === 'zh_cn' ? 'Fail-Closed 安全熔断保护已触发' : 'Fail-Closed Safe Read-Only Mode Active'}
-              </div>
-              <div className="text-xs t2">
-                {status.safe_mode_reason ||
-                  (lang === 'zh_cn'
-                    ? '配置文件异常或损坏，内核已自动进入只读安全模式以防止误清理。'
-                    : 'Configuration integrity check failed; write actions are locked until recovered.')}
-              </div>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => void onRecoverFailClosed(draft)}
-            className="relative z-10 btn-primary px-4 py-2 rounded-xl text-xs font-semibold"
-          >
-            {lang === 'zh_cn' ? '写入安全配置并解除熔断' : 'Recover & Exit Read-Only'}
-          </button>
-        </LiquidGlassCard>
-      )}
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="m-0 text-[16px] font-semibold tracking-[-0.015em] text-[var(--ink-1)]">
+            {isZh ? '系统设置与自动更新' : 'Settings & Auto-Update'}
+          </h1>
+          <p className="mt-0.5 text-[12px] text-[var(--ink-3)]">
+            {isZh ? '外观主题、界面语言、治理策略、动效曲线与 GitHub 应用内更新' : 'Theme, language, governance policy, easing & GitHub auto-updater'}
+          </p>
+        </div>
 
-      {/* Row 1: Appearance / Theme / Language + Motion Curve / Scan Throttle */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <LiquidGlassCard className="lg:col-span-6 p-5 space-y-4">
-          <div className="relative z-10 flex items-center justify-between">
-            <span className="text-sm font-bold t1">
-              {lang === 'zh_cn' ? '外观、液态玻璃与语言' : 'Appearance, Liquid Glass & Language'}
-            </span>
-            <Sparkles size={15} style={{ color: 'var(--accent-blue)' }} />
-          </div>
-
-          <div className="relative z-10 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold t1">{lang === 'zh_cn' ? '玻璃主题风格' : 'Glass Theme'}</div>
-                <div className="text-[11px] t3">
-                  {lang === 'zh_cn' ? '浅色通透水晶 / 深色极光玻璃即时切换' : 'Instant Light Crystal / Dark Aurora glass'}
-                </div>
-              </div>
-              <SegmentedControl<UiTheme>
-                id="settings-theme"
-                value={draft.theme}
-                onChange={(theme) => updateImmediate((prev) => ({ ...prev, theme }))}
-                options={[
-                  {
-                    value: 'light',
-                    label: (
-                      <>
-                        <Sun size={12} />
-                        {s.themeLight}
-                      </>
-                    ),
-                  },
-                  {
-                    value: 'dark',
-                    label: (
-                      <>
-                        <Moon size={12} />
-                        {s.themeDark}
-                      </>
-                    ),
-                  },
-                ]}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold t1">{lang === 'zh_cn' ? '界面语言 (Language)' : 'Interface Language'}</div>
-                <div className="text-[11px] t3">
-                  {lang === 'zh_cn' ? '仅在设置页集中管理，顶部栏保持极简' : 'Centralized here to keep page headers clean'}
-                </div>
-              </div>
-              <SegmentedControl<Language>
-                id="settings-lang"
-                value={draft.language}
-                onChange={(language) => updateImmediate((prev) => ({ ...prev, language }))}
-                options={[
-                  { value: 'zh_cn', label: '简体中文' },
-                  { value: 'en_us', label: 'English' },
-                ]}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold t1">{lang === 'zh_cn' ? '液态折射渲染模式' : 'Refraction Renderer'}</div>
-                <div className="text-[11px] t3">
-                  {lang === 'zh_cn' ? '开启 SVG 色散透镜，或在核显省电模式下切轻量' : 'SVG chromatic lens refraction or low-GPU lite mode'}
-                </div>
-              </div>
-              <SegmentedControl<GlassMode>
-                id="settings-glass-mode"
-                value={draft.glass_mode}
-                onChange={(glass_mode) => updateImmediate((prev) => ({ ...prev, glass_mode }))}
-                options={[
-                  { value: 'refract', label: lang === 'zh_cn' ? '液态折射' : 'Refract' },
-                  { value: 'lite', label: lang === 'zh_cn' ? '轻量省电' : 'Lite' },
-                ]}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold t1">{lang === 'zh_cn' ? '默认扫描强度' : 'Default Scan Intensity'}</div>
-                <div className="text-[11px] t3">{s.scanProfiles[draft.scan_intensity].meta}</div>
-              </div>
-              <SegmentedControl<ScanIntensity>
-                id="settings-scan-intensity"
-                value={draft.scan_intensity}
-                onChange={(scan_intensity) => updateImmediate((prev) => ({ ...prev, scan_intensity }))}
-                options={[
-                  { value: 'quiet', label: s.scanProfiles.quiet.label },
-                  { value: 'balanced', label: s.scanProfiles.balanced.label },
-                  { value: 'turbo', label: s.scanProfiles.turbo.label },
-                ]}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="text-xs font-semibold t1">{lang === 'zh_cn' ? '信息密度模式' : 'Interface Mode'}</div>
-                <div className="text-[11px] t3">
-                  {lang === 'zh_cn' ? '简洁模式隐藏底层技术细节' : 'Simple vs full technical telemetry'}
-                </div>
-              </div>
-              <SegmentedControl<UiMode>
-                id="settings-ui-mode"
-                value={draft.ui_mode}
-                onChange={(ui_mode) => updateImmediate((prev) => ({ ...prev, ui_mode }))}
-                options={[
-                  { value: 'simple', label: lang === 'zh_cn' ? '简洁模式' : 'Simple' },
-                  { value: 'expert', label: lang === 'zh_cn' ? '专家模式' : 'Expert' },
-                ]}
-              />
-            </div>
-          </div>
-        </LiquidGlassCard>
-
-        <LiquidGlassCard className="lg:col-span-6 p-5 flex flex-col justify-between gap-4">
-          <div className="relative z-10">
-            <BezierEditor
-              value={draft.bezier_easing}
-              lang={lang}
-              onChange={(bezier_easing) => {
-                setDraft((prev) => ({ ...prev, bezier_easing }));
-                onLivePreviewPatch({ bezier_easing });
-              }}
-            />
-          </div>
-
-          <div className="relative z-10 space-y-2.5 pt-3 border-t" style={{ borderColor: 'var(--glass-border)' }}>
-            {[
-              {
-                label: lang === 'zh_cn' ? '退出应用时自动恢复全部进程优先级' : 'Restore all process priorities on exit',
-                val: draft.governor.restore_on_exit,
-                onChange: (v: boolean) =>
-                  setDraft((prev) => ({ ...prev, governor: { ...prev.governor, restore_on_exit: v } })),
-              },
-              {
-                label: lang === 'zh_cn' ? '插电状态下也启用后台 EcoQoS 节能降权' : 'Apply EcoQoS throttling on AC power',
-                val: draft.governor.throttle_when_on_ac_power,
-                onChange: (v: boolean) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    governor: { ...prev.governor, throttle_when_on_ac_power: v },
-                  })),
-              },
-              {
-                label: lang === 'zh_cn' ? '启动时自动静默检查 GitHub Releases 新版' : 'Check GitHub Releases on startup',
-                val: draft.check_updates_on_startup,
-                onChange: (v: boolean) =>
-                  setDraft((prev) => ({ ...prev, check_updates_on_startup: v })),
-              },
-              {
-                label:
-                  lang === 'zh_cn'
-                    ? '发现新版时全自动下载、校验 SHA-256 并静默安装重启'
-                    : 'Auto-download, verify SHA-256 & install updates automatically',
-                val: draft.auto_install_updates,
-                onChange: (v: boolean) =>
-                  setDraft((prev) => ({ ...prev, auto_install_updates: v })),
-              },
-            ].map((row) => (
-              <div key={row.label} className="flex items-center justify-between gap-3">
-                <span className="text-xs t2">{row.label}</span>
-                <GelSwitch checked={row.val} onChange={row.onChange} />
-              </div>
-            ))}
-          </div>
-        </LiquidGlassCard>
+        <ActionButton
+          variant="stark"
+          size="sm"
+          state={saveState}
+          icon={<Check className="h-3.5 w-3.5" />}
+          onClick={() => void handleSaveAll()}
+        >
+          {isZh ? '保存全部设置' : 'Save All Settings'}
+        </ActionButton>
       </div>
 
-      {/* Row 2: Whitelist & Scan Roots */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <LiquidGlassCard className="lg:col-span-6 p-5 space-y-3">
-          <div className="relative z-10 flex items-center justify-between">
-            <span className="text-sm font-bold t1 flex items-center gap-1.5">
-              <ShieldCheck size={15} style={{ color: 'var(--accent-emerald)' }} />
-              {lang === 'zh_cn' ? '进程安全白名单' : 'Protected Process Whitelist'}
-            </span>
-            <span className="text-[11px] t3">
-              {draft.whitelist.excluded_processes.length} {lang === 'zh_cn' ? '项豁免' : 'exempt'}
+      {status?.safe_read_only_mode && (
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--warn-border)] bg-[var(--warn-dim)] p-3.5">
+          <div className="flex items-center gap-2 text-[12.5px] font-medium text-[var(--warn)]">
+            <AlertTriangle className="h-4 w-4 shrink-0" />
+            <span>
+              {status.safe_mode_reason ||
+                (isZh ? '配置文件异常已进入安全只读模式，请点击重建有效配置。' : 'Fail-closed read-only mode active.')}
             </span>
           </div>
-          <div className="relative z-10 flex gap-2">
-            <input
-              value={newProc}
-              onChange={(e) => setNewProc(e.target.value)}
-              placeholder={lang === 'zh_cn' ? '例如 obs64.exe 或 wechat.exe' : 'e.g. obs64.exe'}
-              className="glass-input h-8 flex-1 px-3 rounded-xl text-xs font-mono"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                const name = newProc.trim();
-                if (!name) return;
-                if (!draft.whitelist.excluded_processes.includes(name)) {
-                  setDraft((prev) => ({
-                    ...prev,
-                    whitelist: {
-                      ...prev.whitelist,
-                      excluded_processes: [...prev.whitelist.excluded_processes, name],
-                    },
-                  }));
-                }
-                setNewProc('');
-              }}
-              className="btn-glass h-8 px-3 rounded-xl text-xs font-medium flex items-center gap-1"
-            >
-              <Plus size={12} />
-              <span>{lang === 'zh_cn' ? '添加' : 'Add'}</span>
-            </button>
-          </div>
-          <div className="relative z-10 flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-            {draft.whitelist.excluded_processes.length === 0 ? (
-              <span className="text-xs t3">
-                {lang === 'zh_cn' ? '（内核内置 40+ Windows 关键进程保护，此处可额外添加自定义应用）' : '(40+ OS processes always protected by kernel)'}
-              </span>
-            ) : (
-              draft.whitelist.excluded_processes.map((proc) => (
-                <span
-                  key={proc}
-                  className="glass-sub px-2.5 py-1 rounded-full text-xs font-mono t1 flex items-center gap-1.5"
-                >
-                  {proc}
+          <ActionButton variant="warn" size="xs" onClick={() => void recoverFailClosed()}>
+            {isZh ? '立即恢复' : 'Recover'}
+          </ActionButton>
+        </section>
+      )}
+
+      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+        {/* LEFT COLUMN */}
+        <div className="space-y-3.5">
+          <section className="qc-panel p-4">
+            <h2 className="m-0 mb-3.5 text-[13px] font-semibold text-[var(--ink-1)]">
+              {isZh ? '外观与通用' : 'Appearance & General'}
+            </h2>
+            <div className="divide-y divide-[var(--line-subtle)]">
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <span className="text-[12.5px] text-[var(--ink-2)]">{isZh ? '界面主题' : 'Theme'}</span>
+                <SegmentedTabs<UiTheme>
+                  id="set-theme-qc"
+                  size="sm"
+                  value={config.theme}
+                  onChange={(theme) => void patchConfig((c) => ({ ...c, theme }))}
+                  options={[
+                    { value: 'dark', label: isZh ? '深色碳素' : 'Obsidian' },
+                    { value: 'light', label: isZh ? '浅色纸感' : 'Paper' },
+                    { value: 'jade', label: isZh ? '翡翠动效' : 'Jade' },
+                  ]}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <span className="text-[12.5px] text-[var(--ink-2)]">{isZh ? '界面语言' : 'Language'}</span>
+                <SegmentedTabs<Language>
+                  id="set-lang-qc"
+                  size="sm"
+                  value={config.language}
+                  onChange={(language) => void patchConfig((c) => ({ ...c, language }))}
+                  options={[
+                    { value: 'zh_cn', label: '简体中文' },
+                    { value: 'en_us', label: 'English' },
+                  ]}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 py-2.5">
+                <span className="text-[12.5px] text-[var(--ink-2)]">{isZh ? '视图模式' : 'Mode'}</span>
+                <SegmentedTabs<UiMode>
+                  id="set-mode-qc"
+                  size="sm"
+                  value={config.ui_mode}
+                  onChange={(ui_mode) => void patchConfig((c) => ({ ...c, ui_mode }))}
+                  options={[
+                    { value: 'simple', label: isZh ? '简易' : 'Simple' },
+                    { value: 'expert', label: isZh ? '专家' : 'Expert' },
+                  ]}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 pt-2.5">
+                <span className="text-[12.5px] text-[var(--ink-2)]">{isZh ? '默认扫描强度' : 'Default Scan'}</span>
+                <SegmentedTabs<ScanIntensity>
+                  id="set-scan-qc"
+                  size="sm"
+                  value={config.scan_intensity}
+                  onChange={(scan_intensity) => void patchConfig((c) => ({ ...c, scan_intensity }))}
+                  options={[
+                    { value: 'quiet', label: isZh ? '低扰静音' : 'Quiet' },
+                    { value: 'balanced', label: isZh ? '标准平衡' : 'Balanced' },
+                    { value: 'turbo', label: isZh ? '极速全核' : 'Turbo' },
+                  ]}
+                />
+              </div>
+            </div>
+          </section>
+
+          <section className="qc-panel p-4">
+            <h2 className="m-0 mb-3.5 text-[13px] font-semibold text-[var(--ink-1)]">
+              {isZh ? '智能治理策略' : 'Governance Policy'}
+            </h2>
+            <div className="space-y-3.5">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[12.5px]">
+                  <span className="text-[var(--ink-2)]">{isZh ? '内存高水位阈值' : 'Memory Watermark'}</span>
+                  <span className="tabular-nums font-mono font-semibold text-[var(--accent-bright)]">
+                    {threshold}%
+                  </span>
+                </div>
+                <input
+                  id="settings-watermark-slider"
+                  name="settingsWatermark"
+                  type="range"
+                  min={55}
+                  max={95}
+                  value={threshold}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    void patchConfig((c) => ({ ...c, memory: { ...c.memory, high_watermark_percent: v } }), true);
+                  }}
+                  className="qc-range"
+                  style={{
+                    background: `linear-gradient(90deg, var(--accent) 0%, var(--accent) ${thresholdPct}%, var(--bg-track) ${thresholdPct}%)`,
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-[12.5px] text-[var(--ink-2)]">{isZh ? '触发冷却时间' : 'Cooldown'}</span>
+                <div className="inline-flex items-center rounded-[7px] border border-[var(--line-strong)] bg-[var(--bg-input)]">
                   <button
                     type="button"
                     onClick={() =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        whitelist: {
-                          ...prev.whitelist,
-                          excluded_processes: prev.whitelist.excluded_processes.filter((x) => x !== proc),
-                        },
+                      void patchConfig((c) => ({
+                        ...c,
+                        memory: { ...c.memory, cooldown_seconds: Math.max(30, c.memory.cooldown_seconds - 30) },
                       }))
                     }
-                    className="t3 hover:text-rose-500 cursor-pointer"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink-1)]"
                   >
-                    <X size={11} />
+                    <Minus className="h-3 w-3" />
                   </button>
-                </span>
-              ))
-            )}
-          </div>
-        </LiquidGlassCard>
+                  <span className="tabular-nums min-w-[48px] text-center font-mono text-[12px] font-medium text-[var(--ink-1)]">
+                    {cooldown}s
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void patchConfig((c) => ({
+                        ...c,
+                        memory: { ...c.memory, cooldown_seconds: Math.min(900, c.memory.cooldown_seconds + 30) },
+                      }))
+                    }
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center text-[var(--ink-2)] hover:text-[var(--ink-1)]"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
 
-        <LiquidGlassCard className="lg:col-span-6 p-5 space-y-3">
-          <div className="relative z-10 text-sm font-bold t1">
-            {lang === 'zh_cn' ? '排除目录与代码仓库扫描根路径' : 'Excluded Paths & Project Scan Roots'}
-          </div>
-          <div className="relative z-10 space-y-2">
-            <div className="text-[11px] t3">{lang === 'zh_cn' ? '永不清理的目录白名单：' : 'Excluded Paths:'}</div>
-            <div className="flex gap-2">
-              <input
-                value={newPath}
-                onChange={(e) => setNewPath(e.target.value)}
-                placeholder={lang === 'zh_cn' ? '输入绝对路径…' : 'Absolute directory path…'}
-                className="glass-input h-8 flex-1 px-3 rounded-xl text-xs font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => void pickInto('excluded')}
-                className="btn-glass h-8 px-2.5 rounded-xl text-xs"
-                title={lang === 'zh_cn' ? '选择目录' : 'Pick folder'}
-              >
-                <FolderPlus size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = newPath.trim();
-                  if (!p) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    whitelist: {
-                      ...prev.whitelist,
-                      excluded_paths: prev.whitelist.excluded_paths.includes(p)
-                        ? prev.whitelist.excluded_paths
-                        : [...prev.whitelist.excluded_paths, p],
-                    },
-                  }));
-                  setNewPath('');
-                }}
-                className="btn-glass h-8 px-3 rounded-xl text-xs"
-              >
-                <Plus size={12} />
-              </button>
-            </div>
-            {draft.whitelist.excluded_paths.length > 0 && (
-              <div className="space-y-1 max-h-20 overflow-y-auto">
-                {draft.whitelist.excluded_paths.map((p) => (
-                  <div key={p} className="glass-sub px-2.5 py-1 rounded-lg flex items-center justify-between text-[11px] font-mono">
-                    <span className="truncate">{p}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          whitelist: {
-                            ...prev.whitelist,
-                            excluded_paths: prev.whitelist.excluded_paths.filter((x) => x !== p),
-                          },
-                        }))
-                      }
-                      className="t3 hover:text-rose-500 cursor-pointer shrink-0 ml-2"
-                    >
-                      <X size={11} />
-                    </button>
+              <div className="divide-y divide-[var(--line-subtle)]">
+                {[
+                  {
+                    label: isZh ? '自动能效 EcoQoS' : 'Auto Smart EcoQoS',
+                    checked: config.governor.auto_eco_qos_enabled,
+                    tone: 'accent' as const,
+                    onChange: (next: boolean) =>
+                      void patchConfig((c) => ({ ...c, governor: { ...c.governor, auto_eco_qos_enabled: next } })),
+                  },
+                  {
+                    label: isZh ? '回收站优先删除' : 'Recycle Bin First',
+                    checked: config.cleanup.recycle_bin_first,
+                    tone: 'ok' as const,
+                    onChange: (next: boolean) =>
+                      void patchConfig((c) => ({ ...c, cleanup: { ...c.cleanup, recycle_bin_first: next } })),
+                  },
+                  {
+                    label: isZh ? '退出时自动恢复全部进程优先级' : 'Restore All Priorities on Exit',
+                    checked: config.governor.restore_on_exit,
+                    tone: 'accent' as const,
+                    onChange: (next: boolean) =>
+                      void patchConfig((c) => ({ ...c, governor: { ...c.governor, restore_on_exit: next } })),
+                  },
+                ].map((row) => (
+                  <div key={row.label} className="flex items-center justify-between gap-3 py-2.5">
+                    <span className="text-[12.5px] text-[var(--ink-2)]">{row.label}</span>
+                    <SpringSwitch checked={row.checked} tone={row.tone} onChange={row.onChange} />
                   </div>
                 ))}
               </div>
-            )}
 
-            <div className="text-[11px] t3 pt-1">
-              {lang === 'zh_cn' ? '休眠开发项目根目录（用于扫描长期未动的 node_modules / target）：' : 'Project Roots (dormant build artifact scan):'}
-            </div>
-            <div className="flex gap-2">
-              <input
-                value={newRoot}
-                onChange={(e) => setNewRoot(e.target.value)}
-                placeholder={lang === 'zh_cn' ? '例如 D:\\Code' : 'e.g. D:\\Code'}
-                className="glass-input h-8 flex-1 px-3 rounded-xl text-xs font-mono"
-              />
-              <button
-                type="button"
-                onClick={() => void pickInto('root')}
-                className="btn-glass h-8 px-2.5 rounded-xl text-xs"
-              >
-                <FolderPlus size={13} />
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const p = newRoot.trim();
-                  if (!p) return;
-                  setDraft((prev) => ({
-                    ...prev,
-                    cleanup: {
-                      ...prev.cleanup,
-                      project_scan_roots: prev.cleanup.project_scan_roots.includes(p)
-                        ? prev.cleanup.project_scan_roots
-                        : [...prev.cleanup.project_scan_roots, p],
-                    },
-                  }));
-                  setNewRoot('');
-                }}
-                className="btn-glass h-8 px-3 rounded-xl text-xs"
-              >
-                <Plus size={12} />
-              </button>
-            </div>
-            {draft.cleanup.project_scan_roots.length > 0 && (
-              <div className="space-y-1 max-h-20 overflow-y-auto">
-                {draft.cleanup.project_scan_roots.map((p) => (
-                  <div key={p} className="glass-sub px-2.5 py-1 rounded-lg flex items-center justify-between text-[11px] font-mono">
-                    <span className="truncate">{p}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          cleanup: {
-                            ...prev.cleanup,
-                            project_scan_roots: prev.cleanup.project_scan_roots.filter((x) => x !== p),
-                          },
-                        }))
-                      }
-                      className="t3 hover:text-rose-500 cursor-pointer shrink-0 ml-2"
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </LiquidGlassCard>
-      </div>
-
-      {/* Row 3: About KuguaGC & Real In-App Auto-Download + SHA-256 Verify + Auto-Install */}
-      <LiquidGlassCard beam className="p-5 space-y-4">
-        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-          <div className="flex items-center gap-4">
-            <img
-              src="./avatar.png"
-              alt="KuguaGC"
-              className="w-16 h-16 rounded-2xl object-cover shadow-lg border border-white/50 shrink-0"
-            />
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <span className="text-lg font-bold t1">KuguaGC</span>
-                <span
-                  className="px-2 py-0.5 rounded-full text-xs font-mono font-bold bg-sky-500/15 border border-sky-400/40"
-                  style={{ color: 'var(--accent-blue)' }}
-                >
-                  v{status.version}
-                </span>
-              </div>
-              <div className="text-xs t2">
-                {lang === 'zh_cn'
-                  ? 'AI 时代 Windows 11 液态玻璃系统效能与空间治理套件 · Rust 零 Unsafe 安全内核'
-                  : 'Liquid Glass Windows 11 system performance & storage suite · Zero-unsafe Rust core'}
-              </div>
-              <div className="text-[11px] t3 flex flex-wrap items-center gap-3">
-                <span>Author: {status.author}</span>
-                <span>License: MIT / Apache-2.0</span>
+              <div className="border-t border-[var(--line)] pt-3">
                 <button
                   type="button"
-                  onClick={() => void onOpenReleaseUrl(REPO_URL)}
-                  className="hover:underline inline-flex items-center gap-1 cursor-pointer"
-                  style={{ color: 'var(--accent-blue)' }}
+                  onClick={() => setBezierOpen((v) => !v)}
+                  className="flex w-full cursor-pointer items-center justify-between text-[12px] font-medium text-[var(--ink-2)] hover:text-[var(--ink-1)]"
                 >
-                  <span>github.com/uuei/KuguaGC</span>
-                  <ExternalLink size={11} />
+                  <span className="inline-flex items-center gap-2">
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-[var(--accent-bright)]" />
+                    {isZh ? 'Bézier 动效缓动曲线调校' : 'Bézier Easing Curve'}
+                  </span>
+                  {bezierOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                 </button>
+                {bezierOpen && (
+                  <div className="mt-3">
+                    {config.theme === 'jade' ? (
+                      <LiveDotEasingCard
+                        value={bezier}
+                        title={isZh ? 'Easing 实时缓动曲线' : 'Easing'}
+                        onChange={(next) => void patchConfig((c) => ({ ...c, bezier_easing: next }), true)}
+                      />
+                    ) : (
+                      <BezierEditor
+                        value={bezier}
+                        lang={lang}
+                        onChange={(next) => void patchConfig((c) => ({ ...c, bezier_easing: next }), true)}
+                      />
+                    )}
+                  </div>
+                )}
               </div>
             </div>
-          </div>
-
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-            {updateState.state === 'available' && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  fireClickSpark(e.clientX, e.clientY, draft.theme);
-                  if (updateState.release.can_auto_install) {
-                    void onDownloadAndInstallUpdate();
-                  } else {
-                    void onOpenReleaseUrl(updateState.release.html_url);
-                  }
-                }}
-                className="btn-primary shimmer-bar px-4 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-              >
-                <Download size={14} />
-                <span>
-                  {updateState.release.can_auto_install
-                    ? lang === 'zh_cn'
-                      ? `自动下载并安装 ${updateState.release.tag_name}`
-                      : `Auto-Update to ${updateState.release.tag_name}`
-                    : lang === 'zh_cn'
-                      ? `发现新版 ${updateState.release.tag_name}`
-                      : `View ${updateState.release.tag_name}`}
-                </span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              disabled={
-                updateState.state === 'checking' ||
-                updateState.state === 'downloading' ||
-                updateState.state === 'verifying' ||
-                updateState.state === 'installing'
-              }
-              onClick={() => void onCheckUpdates()}
-              className="btn-glass px-4 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-            >
-              {updateState.state === 'checking' ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : updateState.state === 'up_to_date' ? (
-                <CheckCircle2 size={14} style={{ color: 'var(--accent-emerald)' }} />
-              ) : (
-                <RefreshCw size={14} />
-              )}
-              <span>
-                {updateState.state === 'checking'
-                  ? lang === 'zh_cn'
-                    ? '正在检查新版本…'
-                    : 'Checking…'
-                  : updateState.state === 'up_to_date'
-                    ? lang === 'zh_cn'
-                      ? `已是最新 (v${updateState.current_version})`
-                      : `Up to date (v${updateState.current_version})`
-                    : lang === 'zh_cn'
-                      ? '检查更新'
-                      : 'Check for Updates'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              disabled={saving}
-              onClick={(e) => void handleSaveAll(e)}
-              className="btn-primary shimmer-bar px-5 h-10 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5"
-            >
-              {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
-              <span>{s.saveSettings}</span>
-            </button>
-          </div>
+          </section>
         </div>
 
-        {/* Rich In-App Auto-Update Panel (Available / Downloading / Verifying / Installing) */}
-        {updateState.state === 'available' && (
-          <div className="relative z-10 glass-sub p-3.5 rounded-2xl flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="space-y-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-bold t1">
-                  {lang === 'zh_cn'
-                    ? `新版本 ${updateState.release.tag_name} 已就绪（无需打开浏览器）`
-                    : `Version ${updateState.release.tag_name} ready for in-app install`}
-                </span>
-                {updateState.release.asset_size_bytes > 0 && (
-                  <span className="font-mono t3">{formatBytes(updateState.release.asset_size_bytes)}</span>
-                )}
-                <span
-                  className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/15 border border-emerald-500/35"
-                  style={{ color: 'var(--accent-emerald)' }}
-                >
-                  {updateState.release.package_kind === 'portable_zip'
-                    ? lang === 'zh_cn'
-                      ? '便携版免 UAC 无缝替换 · SHA-256 校验'
-                      : 'Portable Hot-Swap · SHA-256 Verified'
-                    : lang === 'zh_cn'
-                      ? '安装版静默升级重启 · SHA-256 校验'
-                      : 'Silent Upgrade & Relaunch · SHA-256 Verified'}
-                </span>
+        {/* RIGHT COLUMN */}
+        <div className="space-y-3.5">
+          {/* About & True In-App Auto-Updater */}
+          <section className="qc-panel p-4">
+            <h2 className="m-0 mb-3.5 text-[13px] font-semibold text-[var(--ink-1)]">
+              {isZh ? '关于与 GitHub 自动更新' : 'About & GitHub Auto-Update'}
+            </h2>
+
+            <div className="mb-3.5 flex items-center gap-3">
+              <img
+                src="./avatar.png"
+                alt="KuguaGC"
+                className="h-11 w-11 rounded-[9px] object-cover ring-1 ring-white/15"
+              />
+              <div>
+                <div className="text-[15px] font-semibold text-[var(--ink-1)]">
+                  KuguaGC <span className="font-mono text-[12.5px] text-[var(--ink-3)]">v{status?.version ?? '2.2.0'}</span>
+                </div>
+                <div className="text-[11.5px] text-[var(--ink-3)]">
+                  by {status?.author ?? 'uuei'} · Rust Zero-Unsafe Core
+                </div>
               </div>
-              {updateState.release.notes_summary && (
-                <div className="text-[11px] t2 line-clamp-2 whitespace-pre-line">
-                  {updateState.release.notes_summary}
+            </div>
+
+            <div className="mb-3.5 divide-y divide-[var(--line-subtle)]">
+              <div className="flex items-center justify-between gap-3 py-2">
+                <span className="text-[12.5px] text-[var(--ink-2)]">
+                  {isZh ? '启动时自动检查 GitHub Releases 更新' : 'Check GitHub Releases on Startup'}
+                </span>
+                <SpringSwitch
+                  checked={config.check_updates_on_startup}
+                  onChange={(next) => void patchConfig((c) => ({ ...c, check_updates_on_startup: next }))}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 py-2">
+                <span className="text-[12.5px] text-[var(--ink-2)]">
+                  {isZh ? '发现新版本自动下载并静默安装' : 'Auto-Download & Install Updates'}
+                </span>
+                <SpringSwitch
+                  checked={config.auto_install_updates}
+                  tone="ok"
+                  onChange={(next) => void patchConfig((c) => ({ ...c, auto_install_updates: next }))}
+                />
+              </div>
+            </div>
+
+            <div className="qc-inset space-y-3 p-3.5">
+              {updateState.state === 'downloading' ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[12px] font-medium text-[var(--ink-1)]">
+                    <span className="flex items-center gap-2">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-bright)]" />
+                      {isZh ? `正在应用内下载 ${updateState.tag_name}` : `Downloading ${updateState.tag_name}`}
+                    </span>
+                    <span className="tabular-nums font-mono text-[var(--accent-bright)]">{updateState.percent}%</span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-[var(--bg-track)]">
+                    <div
+                      className="qc-shimmer h-full rounded-full bg-[var(--accent)]"
+                      style={{ width: `${Math.max(5, updateState.percent)}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--ink-3)]">
+                    <span className="tabular-nums font-mono">
+                      {formatBytes(updateState.downloaded_bytes)} / {formatBytes(updateState.total_bytes)} ·{' '}
+                      {formatBytes(updateState.speed_bps)}/s
+                    </span>
+                    <ActionButton size="xs" variant="danger" onClick={() => void cancelUpdateDownload()}>
+                      {isZh ? '取消下载' : 'Cancel'}
+                    </ActionButton>
+                  </div>
+                </div>
+              ) : updateState.state === 'verifying' ? (
+                <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--ok)]">
+                  <ShieldCheck className="h-4 w-4 animate-pulse" />
+                  <span>{isZh ? `正在校验 ${updateState.asset_name} 的 SHA-256 哈希...` : `Verifying SHA-256...`}</span>
+                </div>
+              ) : updateState.state === 'installing' ? (
+                <div className="flex items-center gap-2 text-[12px] font-medium text-[var(--ok)]">
+                  <Sparkles className="h-4 w-4 animate-spin" />
+                  <span>{isZh ? `校验通过，正在自动安装 ${updateState.tag_name} 并重启...` : `Installing ${updateState.tag_name}...`}</span>
+                </div>
+              ) : updateState.state === 'available' ? (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--ink-1)]">
+                    <span className="h-2 w-2 rounded-full bg-[var(--ok)]" />
+                    <span>
+                      {isZh ? `发现新版本 ${updateState.release.tag_name}` : `New Release ${updateState.release.tag_name}`}
+                    </span>
+                    {updateState.release.asset_size_bytes > 0 && (
+                      <span className="font-mono text-[11px] text-[var(--ink-3)]">
+                        ({formatBytes(updateState.release.asset_size_bytes)})
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <ActionButton
+                      variant="accent"
+                      size="xs"
+                      icon={<Download className="h-3 w-3" />}
+                      onClick={() => void downloadAndInstallUpdate()}
+                    >
+                      {isZh ? '自动下载并安装' : 'Download & Install'}
+                    </ActionButton>
+                    <ActionButton
+                      variant="subtle"
+                      size="xs"
+                      icon={<ExternalLink className="h-3 w-3" />}
+                      onClick={() => void openReleaseUrl(updateState.release.html_url)}
+                    >
+                      {isZh ? '发行说明' : 'Notes'}
+                    </ActionButton>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2 text-[12px] text-[var(--ink-2)]">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        updateState.state === 'error' && !updateState.message.includes('Windows WinHTTP')
+                          ? 'bg-[var(--warn)]'
+                          : 'bg-[var(--ok)]'
+                      }`}
+                    />
+                    <span>
+                      {updateState.state === 'checking'
+                        ? isZh
+                          ? '正在检查 GitHub Releases...'
+                          : 'Checking GitHub Releases...'
+                        : updateState.state === 'error' && !updateState.message.includes('Windows WinHTTP')
+                          ? updateState.message
+                          : isZh
+                            ? `当前为 v${status?.version ?? '2.2.0'} · 支持应用内下载、SHA-256 校验与静默安装`
+                            : `On v${status?.version ?? '2.2.0'} · In-app SHA-256 auto-updater ready`}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <ActionButton
+                      variant="subtle"
+                      size="xs"
+                      state={updateState.state === 'checking' ? 'loading' : 'idle'}
+                      icon={<RefreshCw className="h-3 w-3" />}
+                      onClick={() => void checkUpdates(true)}
+                    >
+                      {isZh ? '立即检查更新' : 'Check Updates'}
+                    </ActionButton>
+                    <ActionButton
+                      variant="subtle"
+                      size="xs"
+                      icon={<ExternalLink className="h-3 w-3" />}
+                      onClick={() => void openReleaseUrl('https://github.com/uuei/KuguaGC/releases')}
+                    >
+                      GitHub Releases
+                    </ActionButton>
+                  </div>
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => void onOpenReleaseUrl(updateState.release.html_url)}
-              className="btn-glass px-3 py-1.5 rounded-xl text-[11px] font-medium shrink-0 inline-flex items-center gap-1"
-            >
-              <span>{lang === 'zh_cn' ? '查看更新说明' : 'Release Notes'}</span>
-              <ExternalLink size={11} />
-            </button>
-          </div>
-        )}
+          </section>
 
-        {updateState.state === 'downloading' && (
-          <div className="relative z-10 glass-sub p-3.5 rounded-2xl space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 font-semibold t1">
-                <Loader2 size={14} className="animate-spin" style={{ color: 'var(--accent-blue)' }} />
-                <span>
-                  {lang === 'zh_cn'
-                    ? `正在应用内下载 ${updateState.tag_name} (${updateState.asset_name})…`
-                    : `Downloading ${updateState.tag_name} (${updateState.asset_name})…`}
-                </span>
-              </div>
-              <div className="flex items-center gap-3">
-                <span className="font-mono font-bold flex items-baseline" style={{ color: 'var(--accent-blue)' }}>
-                  <NumberFlow value={updateState.percent} />
-                  <span>%</span>
-                </span>
-                <span className="text-[11px] font-mono t3">
-                  {formatBytes(updateState.downloaded_bytes)} / {formatBytes(updateState.total_bytes)}
-                  {updateState.speed_bps > 0 ? ` · ${formatBytes(updateState.speed_bps)}/s` : ''}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void onCancelUpdateDownload()}
-                  className="btn-danger px-2.5 py-1 rounded-lg text-[11px] font-semibold"
+          {/* Whitelist & Scan Directories */}
+          <section className="qc-panel p-4">
+            <h2 className="m-0 mb-3 text-[13px] font-semibold text-[var(--ink-1)]">
+              {isZh ? '安全白名单与扫描目录' : 'Whitelist & Scan Directories'}
+            </h2>
+
+            <div className="mb-3 flex flex-wrap gap-1.5">
+              {config.whitelist.excluded_processes.map((proc) => (
+                <span
+                  key={proc}
+                  className="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--line-strong)] bg-[var(--bg-elevated)] px-2.5 py-1 font-mono text-[11.5px] text-[var(--ink-1)]"
                 >
-                  {lang === 'zh_cn' ? '取消下载' : 'Cancel'}
-                </button>
-              </div>
+                  <span>{proc}</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void patchConfig((c) => ({
+                        ...c,
+                        whitelist: {
+                          ...c.whitelist,
+                          excluded_processes: c.whitelist.excluded_processes.filter((x) => x !== proc),
+                        },
+                      }))
+                    }
+                    className="cursor-pointer text-[var(--ink-3)] hover:text-[var(--danger)]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
             </div>
-            <div className="h-2 rounded-full overflow-hidden" style={{ background: 'var(--track-bg)' }}>
-              <div
-                className="h-full rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-emerald-400 shimmer-bar"
-                style={{ width: `${Math.max(3, updateState.percent)}%`, transition: 'width 0.2s ease' }}
+
+            <div className="flex items-center gap-2">
+              <input
+                id="settings-whitelist-input"
+                name="whitelistEntry"
+                type="text"
+                value={newWhitelist}
+                onChange={(e) => setNewWhitelist(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleAddWhitelist();
+                }}
+                placeholder={isZh ? '输入进程名或保护路径...' : 'Add process name or path...'}
+                className="qc-input h-8 flex-1 px-3"
               />
+              <ActionButton variant="subtle" size="sm" icon={<Plus className="h-3.5 w-3.5" />} onClick={handleAddWhitelist}>
+                {isZh ? '添加' : 'Add'}
+              </ActionButton>
             </div>
-          </div>
-        )}
 
-        {(updateState.state === 'verifying' || updateState.state === 'installing') && (
-          <div className="relative z-10 glass-sub p-3.5 rounded-2xl flex items-center gap-2.5 text-xs font-semibold">
-            <Loader2 size={15} className="animate-spin" style={{ color: 'var(--accent-emerald)' }} />
-            <span style={{ color: 'var(--accent-emerald)' }}>
-              {updateState.state === 'verifying'
-                ? lang === 'zh_cn'
-                  ? `下载完成，正在严格校验 ${updateState.asset_name} 的 SHA-256 完整性…`
-                  : `Verifying SHA-256 integrity of ${updateState.asset_name}…`
-                : lang === 'zh_cn'
-                  ? `SHA-256 校验通过！正在自动安装 ${updateState.tag_name} 并重启 KuguaGC…`
-                  : `SHA-256 verified! Installing ${updateState.tag_name} and restarting KuguaGC…`}
-            </span>
-          </div>
-        )}
-      </LiquidGlassCard>
-
-      {updateState.state === 'error' && (
-        <div className="text-xs px-2" style={{ color: 'var(--accent-amber)' }}>
-          {lang === 'zh_cn'
-            ? `更新提示：${updateState.message}（已自动继承系统代理，如网络波动可稍后重试）`
-            : `Updater: ${updateState.message}`}
+            <div className="mt-4 border-t border-[var(--line)] pt-3">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-[12px] font-medium text-[var(--ink-2)]">
+                  {isZh ? '项目清理扫描目录' : 'Project Scan Roots'}
+                </span>
+                <ActionButton
+                  variant="subtle"
+                  size="xs"
+                  icon={<FolderPlus className="h-3 w-3" />}
+                  onClick={() => void handleAddScanRoot()}
+                >
+                  {isZh ? '浏览添加' : 'Add Folder'}
+                </ActionButton>
+              </div>
+              {config.cleanup.project_scan_roots.length === 0 ? (
+                <div className="text-[11.5px] text-[var(--ink-3)]">
+                  {isZh ? '默认扫描用户目录与常用开发缓存目录' : 'Scans user home & common dev cache roots'}
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {config.cleanup.project_scan_roots.map((dir) => (
+                    <div key={dir} className="qc-inset flex items-center justify-between gap-2 px-3 py-1.5 font-mono text-[11.5px]">
+                      <span className="truncate text-[var(--ink-2)]">{dir}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void patchConfig((c) => ({
+                            ...c,
+                            cleanup: {
+                              ...c.cleanup,
+                              project_scan_roots: c.cleanup.project_scan_roots.filter((x) => x !== dir),
+                            },
+                          }))
+                        }
+                        className="cursor-pointer text-[var(--ink-3)] hover:text-[var(--danger)]"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
         </div>
-      )}
+      </div>
     </div>
   );
 }

@@ -1,202 +1,343 @@
-import { CopyButton, LiquidGlassCard } from '../components/MotionPrimitives';
-import { fireClickSpark } from '../components/LiquidGlassDefs';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  CornerDownRight,
+  Cpu,
+  Plus,
+  Trash2,
+  Zap,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { AnimatedCopyButton } from '../components/motion/AnimatedCopyButton';
+import { ActionButton } from '../components/ui/ActionButton';
 import { formatBytes } from '../lib/bridge';
-import type { ShadowProcessFinding, UiTheme, KuguaGcConfig } from '../types/api';
+import { cn } from '../lib/cn';
+import { useKuguaStore } from '../stores/useKuguaStore';
+import type { ShadowProcessFinding } from '../types/api';
 
-export function ShadowRadarPage({
-  config,
-  shadows,
-  theme,
-  onReap,
-  onAddWhitelist,
-  onCopied,
-}: {
-  config: KuguaGcConfig;
-  shadows: ShadowProcessFinding[];
-  theme: UiTheme;
-  onReap: (targets: ShadowProcessFinding[]) => Promise<void>;
-  onAddWhitelist: (procName: string) => Promise<void>;
-  onCopied: () => void;
-}) {
-  const lang = config.language;
-  const totalRam = shadows.reduce((s, x) => s + x.private_ram_bytes, 0);
-  const totalVram = shadows.reduce((s, x) => s + x.vram_bytes, 0);
-  const reapable = shadows.filter((s) => s.grace_remaining_secs === 0);
+const IDE_SOURCES = [
+  { id: 'all', label: '全部', labelEn: 'All' },
+  { id: 'cursor', label: 'Cursor', labelEn: 'Cursor' },
+  { id: 'claude', label: 'Claude', labelEn: 'Claude' },
+  { id: 'vscode', label: 'VS Code', labelEn: 'VS Code' },
+  { id: 'antigravity', label: 'Antigravity', labelEn: 'Antigravity' },
+  { id: 'windsurf', label: 'Windsurf', labelEn: 'Windsurf' },
+];
+
+export function ShadowRadarPage() {
+  const status = useKuguaStore((s) => s.status);
+  const config = useKuguaStore((s) => s.config);
+  const shadows = useKuguaStore((s) => s.shadows);
+  const reapShadows = useKuguaStore((s) => s.reapShadows);
+  const patchConfig = useKuguaStore((s) => s.patchConfig);
+
+  const [sourceFilter, setSourceFilter] = useState('all');
+  const [reapAllState, setReapAllState] = useState<'idle' | 'loading' | 'done'>('idle');
+  const [reapingPid, setReapingPid] = useState<number | null>(null);
+
+  const isZh = config?.language !== 'en_us';
+
+  const visibleShadows = useMemo(() => {
+    if (sourceFilter === 'all') return shadows;
+    return shadows.filter((sh) =>
+      `${sh.orphan_parent_name ?? ''} ${sh.cmdline} ${sh.signature_id}`
+        .toLowerCase()
+        .includes(sourceFilter),
+    );
+  }, [shadows, sourceFilter]);
+
+  const totalRam = visibleShadows.reduce((acc, s) => acc + s.private_ram_bytes, 0);
+  const totalVram = visibleShadows.reduce((acc, s) => acc + s.vram_bytes, 0);
+
+  const radarNodes = useMemo(
+    () =>
+      visibleShadows.slice(0, 6).map((sh, i) => {
+        const angle = (i * 124 - 132) * (Math.PI / 180);
+        const radius = 42 + (i % 3) * 18;
+        return {
+          pid: sh.identity.pid,
+          x: 110 + Math.cos(angle) * radius,
+          y: 110 + Math.sin(angle) * radius,
+        };
+      }),
+    [visibleShadows],
+  );
+
+  const handleReapAll = async () => {
+    if (visibleShadows.length === 0) return;
+    setReapAllState('loading');
+    const r = await reapShadows(visibleShadows);
+    setReapAllState(r ? 'done' : 'idle');
+    window.setTimeout(() => setReapAllState('idle'), 1500);
+  };
+
+  const handleWhitelist = async (finding: ShadowProcessFinding) => {
+    const name = finding.process_name.toLowerCase();
+    await patchConfig((c) => {
+      if (c.whitelist.excluded_processes.some((x) => x.toLowerCase() === name)) return c;
+      return {
+        ...c,
+        whitelist: {
+          ...c.whitelist,
+          excluded_processes: [...c.whitelist.excluded_processes, finding.process_name],
+        },
+      };
+    });
+  };
 
   return (
-    <div className="space-y-4">
-      {/* Top Radar Hero */}
-      <LiquidGlassCard beam className="p-5 flex flex-col md:flex-row items-center gap-6">
-        <div className="relative z-10 w-[124px] h-[124px] shrink-0">
-          <svg viewBox="0 0 128 128" className="w-full h-full">
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="m-0 text-[16px] font-semibold tracking-[-0.015em] text-[var(--ink-1)]">
+            {isZh ? 'AI / MCP 影子雷达' : 'AI / MCP Shadow Radar'}
+          </h1>
+          <p className="mt-0.5 text-[12px] text-[var(--ink-3)]">
+            {isZh
+              ? '四维 100 分透明判定：父 IDE 退出 + AI/MCP 特征 + 无可见窗口 + 资源占用（PID+创建时间双锁防误杀）'
+              : '4-dimension transparent scoring: Exited parent + AI/MCP signature + headless + footprint'}
+          </p>
+        </div>
+
+        <span className="qc-badge qc-badge-ok">
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
+          {status?.etw_active
+            ? isZh
+              ? 'ETW 血缘监控运行中'
+              : 'ETW Lineage Active'
+            : isZh
+              ? '血缘快照监控中'
+              : 'Lineage Snapshot Active'}
+        </span>
+      </div>
+
+      {/* Hero Radar Matrix + Harvest Summary */}
+      <section className="qc-panel grid grid-cols-1 overflow-hidden lg:grid-cols-12">
+        <div className="flex items-center justify-center border-b border-[var(--line)] bg-[var(--bg-code)] p-5 lg:col-span-5 lg:border-r lg:border-b-0">
+          <svg viewBox="0 0 220 220" className="h-[212px] w-[212px] overflow-visible">
             <defs>
-              <linearGradient id="radarSweepGrad" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.55" />
-                <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
+              <linearGradient id="qc-radar-sweep-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stopColor="#8b7cff" stopOpacity="0.45" />
+                <stop offset="100%" stopColor="#8b7cff" stopOpacity="0" />
               </linearGradient>
             </defs>
-            <circle cx="64" cy="64" r="56" fill="rgba(14,165,233,0.08)" stroke="rgba(56,189,248,0.35)" />
-            <circle cx="64" cy="64" r="36" fill="none" stroke="rgba(56,189,248,0.22)" />
-            <circle cx="64" cy="64" r="16" fill="none" stroke="rgba(56,189,248,0.22)" />
-            <path className="radar-sweep" d="M64,64 L64,8 A56,56 0 0,1 112,92 Z" fill="url(#radarSweepGrad)" />
-            {shadows.slice(0, 6).map((sh, i) => {
-              const pts = [
-                [42, 38],
-                [88, 78],
-                [48, 86],
-                [82, 40],
-                [36, 66],
-                [76, 92],
-              ];
-              const [cx, cy] = pts[i % pts.length];
-              return (
-                <circle
-                  key={sh.identity.pid}
-                  cx={cx}
-                  cy={cy}
-                  r="5"
-                  fill="#F59E0B"
-                  style={{ filter: 'drop-shadow(0 0 8px #F59E0B)' }}
-                />
-              );
-            })}
+
+            {[30, 70, 110, 150, 190].map((pos) => (
+              <g key={pos} opacity="0.45">
+                <line x1={pos} y1="12" x2={pos} y2="208" stroke="var(--line)" strokeWidth="0.7" />
+                <line x1="12" y1={pos} x2="208" y2={pos} stroke="var(--line)" strokeWidth="0.7" />
+              </g>
+            ))}
+
+            {[32, 60, 88].map((r) => (
+              <circle
+                key={r}
+                cx="110"
+                cy="110"
+                r={r}
+                fill="none"
+                stroke="var(--line-strong)"
+                strokeWidth={r === 88 ? '1.1' : '0.8'}
+              />
+            ))}
+
+            <g className="qc-radar-spin">
+              <path d="M 110 110 L 110 22 A 88 88 0 0 1 186 66 Z" fill="url(#qc-radar-sweep-grad)" />
+              <line x1="110" y1="110" x2="110" y2="22" stroke="#a698ff" strokeWidth="1.4" />
+            </g>
+
+            <circle cx="110" cy="110" r="2.5" fill="#a698ff" />
+
+            {radarNodes.map((node) => (
+              <g key={node.pid}>
+                <circle cx={node.x} cy={node.y} r="9" fill="none" stroke="#f59e0b" strokeWidth="1.2" className="qc-pulse" />
+                <circle cx={node.x} cy={node.y} r="3.5" fill="#f59e0b" />
+                <text
+                  x={node.x}
+                  y={node.y + 16}
+                  textAnchor="middle"
+                  fill="var(--ink-2)"
+                  fontSize="9.5"
+                  className="font-mono"
+                >
+                  PID:{node.pid}
+                </text>
+              </g>
+            ))}
           </svg>
         </div>
 
-        <div className="relative z-10 flex-1 space-y-2.5">
-          <div className="text-xs font-semibold" style={{ color: 'var(--accent-amber)' }}>
-            {lang === 'zh_cn'
-              ? `四维评分 ≥ ${config.governor.shadow_min_score_to_flag} 自动告警 · 默认绝不偷偷误杀（含宽限期防误杀保护）`
-              : `4-Dim Score ≥ ${config.governor.shadow_min_score_to_flag} alerts · Never auto-killed silently`}
-          </div>
-          <div className="text-2xl font-bold font-mono t1">
-            {shadows.length === 0
-              ? lang === 'zh_cn'
-                ? '当前无孤儿 AI / MCP 影子进程'
-                : 'No Orphaned AI / MCP Shadow Processes'
-              : lang === 'zh_cn'
-                ? `检测到 ${shadows.length} 个孤儿进程 · ${formatBytes(totalRam)} 内存${
-                    totalVram > 0 ? ` · ${formatBytes(totalVram)} 显存` : ''
-                  }`
-                : `${shadows.length} orphaned process(es) · ${formatBytes(totalRam)} RAM`}
-          </div>
-          <div className="text-xs t2 leading-relaxed">
-            {lang === 'zh_cn'
-              ? '判断原理：基于 Windows ETW 与 100ns 精度 CreationTime 校验亲父进程是否已退出（防 PID 回收复用误认新爹），再叠加 AI/MCP 命令行特征、无窗口空转/闲置时长、内存显存占比进行四维透明打分。'
-              : 'Detection engine: verifies exited parent via ETW + 100ns CreationTime (immune to Windows PID reuse), combined with AI/MCP cmdline signatures, headless spin/idle anomalies, and RAM/VRAM footprint.'}
-          </div>
-          {reapable.length > 0 && (
-            <button
-              type="button"
-              onClick={(e) => {
-                fireClickSpark(e.clientX, e.clientY, theme);
-                void onReap(reapable);
-              }}
-              className="mt-1 px-4 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 border border-amber-500/45 text-xs font-semibold transition cursor-pointer"
-              style={{ color: 'var(--accent-amber)' }}
-            >
-              {lang === 'zh_cn'
-                ? `安全收割全部已过宽限期的孤儿 (${reapable.length})`
-                : `Gracefully Reap Eligible Orphans (${reapable.length})`}
-            </button>
-          )}
-        </div>
-      </LiquidGlassCard>
+        <div className="flex flex-col justify-between gap-4 p-5 lg:col-span-7">
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-[13px] font-medium">
+              {visibleShadows.length > 0 ? (
+                <>
+                  <AlertTriangle className="h-4 w-4 text-[var(--warn)]" />
+                  <span className="text-[var(--warn)]">
+                    {isZh
+                      ? `检测到 ${visibleShadows.length} 个孤儿 AI / MCP 残留进程`
+                      : `${visibleShadows.length} orphan AI / MCP process(es) detected`}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <CheckCircle2 className="h-4 w-4 text-[var(--ok)]" />
+                  <span className="text-[var(--ok)]">
+                    {isZh ? '进程血缘树健康，无孤儿残留' : 'No orphan AI / MCP processes'}
+                  </span>
+                </>
+              )}
+            </div>
 
-      {/* Transparent 4-Dim Scored Finding Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {shadows.length === 0 ? (
-          <LiquidGlassCard className="lg:col-span-3 p-10 text-center t2 text-sm">
-            {lang === 'zh_cn'
-              ? '系统非常干净：未检测到遗留的 MCP stdio 服务、无头 Playwright 浏览器或孤儿 AI 编程代理进程。'
-              : 'All clean: no orphaned MCP servers, headless browsers, or stray AI agent children detected.'}
-          </LiquidGlassCard>
-        ) : (
-          shadows.map((sh) => (
-            <LiquidGlassCard key={`${sh.identity.pid}-${sh.identity.creation_time_100ns}`} className="p-4 flex flex-col justify-between gap-3">
-              <div className="relative z-10 space-y-2.5">
-                <div className="flex items-center gap-3">
-                  <div className="w-11 h-11 rounded-full bg-amber-500/15 border-2 border-amber-500/65 flex flex-col items-center justify-center leading-none shrink-0">
-                    <span className="text-sm font-bold font-mono" style={{ color: 'var(--accent-amber)' }}>
-                      {sh.score}
-                    </span>
-                    <span className="text-[9px] t3">/100</span>
-                  </div>
+            <div className="tabular-nums flex flex-wrap items-baseline gap-2.5 font-mono">
+              <span className="text-[30px] leading-none font-semibold text-[var(--ink-1)]">
+                {formatBytes(totalRam)}
+              </span>
+              <span className="text-[12px] text-[var(--ink-3)]">{isZh ? '内存' : 'RAM'}</span>
+              <span className="text-[var(--line-strong)]">/</span>
+              <span className="text-[24px] leading-none font-semibold text-[var(--ink-1)]">
+                {formatBytes(totalVram)}
+              </span>
+              <span className="text-[12px] text-[var(--ink-3)]">{isZh ? '显存' : 'VRAM'}</span>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {IDE_SOURCES.map((src) => {
+                const active = sourceFilter === src.id;
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    onClick={() => setSourceFilter(src.id)}
+                    className={cn(
+                      'cursor-pointer rounded-[6px] border px-2.5 py-1 text-[11.5px] font-medium transition-colors',
+                      active
+                        ? 'border-[var(--accent-border)] bg-[var(--accent-dim)] text-[var(--accent-bright)]'
+                        : 'border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--ink-2)] hover:text-[var(--ink-1)]',
+                    )}
+                  >
+                    {isZh ? src.label : src.labelEn}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end border-t border-[var(--line)] pt-3.5">
+            <ActionButton
+              variant="accent"
+              size="md"
+              disabled={visibleShadows.length === 0}
+              state={reapAllState}
+              icon={<Zap className="h-3.5 w-3.5" />}
+              onClick={() => void handleReapAll()}
+            >
+              {isZh ? '全部安全收割' : 'Safely Reap All'}
+            </ActionButton>
+          </div>
+        </div>
+      </section>
+
+      {/* Bottom Finding Cards */}
+      {visibleShadows.length === 0 ? (
+        <section className="qc-panel p-8 text-center">
+          <CheckCircle2 className="mx-auto mb-2 h-6 w-6 text-[var(--ok)]" />
+          <div className="text-[13.5px] font-semibold text-[var(--ink-1)]">
+            {isZh ? '当前无无主 AI / MCP 进程' : 'Process Tree is Clean'}
+          </div>
+        </section>
+      ) : (
+        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 xl:grid-cols-3">
+          {visibleShadows.map((sh) => (
+            <section key={sh.identity.pid} className="qc-panel flex flex-col justify-between gap-3.5 p-4">
+              <div className="space-y-3">
+                <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <div className="text-sm font-bold t1 truncate">{sh.process_name}</div>
-                    <div className="text-[11px] t3 font-mono truncate">
-                      PID {sh.identity.pid} · {formatBytes(sh.private_ram_bytes)}
+                    <div className="truncate text-[13.5px] font-semibold text-[var(--ink-1)]">
+                      {sh.process_name}{' '}
+                      <span className="tabular-nums font-mono text-[11px] text-[var(--ink-3)]">
+                        #{sh.identity.pid}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 line-clamp-1 text-[11.5px] text-[var(--ink-3)]">
+                      {isZh ? sh.reason_zh : sh.reason_en}
                     </div>
                   </div>
+                  <span className="tabular-nums shrink-0 rounded-[6px] border border-[var(--warn-border)] bg-[var(--warn-dim)] px-2 py-0.5 font-mono text-[12px] font-semibold text-[var(--warn)]">
+                    {sh.score}/100
+                  </span>
                 </div>
 
-                {/* Transparent 4-Dim Real Score Breakdown! */}
-                <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-                  <div className="glass-sub px-2 py-1 rounded-lg flex justify-between">
-                    <span className="t3">{lang === 'zh_cn' ? '① 孤儿血缘' : '① Orphan'}</span>
-                    <span className="font-mono font-bold" style={{ color: 'var(--accent-amber)' }}>
-                      +{sh.score_orphan}
+                <div className="space-y-1 text-[11.5px] text-[var(--ink-2)]">
+                  <div className="flex items-center gap-1.5 truncate">
+                    <CornerDownRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent-bright)]" />
+                    <span className="truncate">
+                      {sh.orphan_parent_name || 'IDE'} ({isZh ? '已退出' : 'exited'}) →{' '}
+                      <strong className="text-[var(--ink-1)]">{sh.process_name}</strong>
                     </span>
                   </div>
-                  <div className="glass-sub px-2 py-1 rounded-lg flex justify-between">
-                    <span className="t3">{lang === 'zh_cn' ? '② AI/MCP特征' : '② AI Sig'}</span>
-                    <span className="font-mono font-bold" style={{ color: 'var(--accent-blue)' }}>
-                      +{sh.score_signature}
-                    </span>
-                  </div>
-                  <div className="glass-sub px-2 py-1 rounded-lg flex justify-between">
-                    <span className="t3">{lang === 'zh_cn' ? '③ 无窗异常' : '③ Behavior'}</span>
-                    <span className="font-mono font-bold t1">+{sh.score_behavior}</span>
-                  </div>
-                  <div className="glass-sub px-2 py-1 rounded-lg flex justify-between">
-                    <span className="t3">{lang === 'zh_cn' ? '④ 内存显存' : '④ Resource'}</span>
-                    <span className="font-mono font-bold" style={{ color: 'var(--accent-violet)' }}>
-                      +{sh.score_resource}
+                  <div className="tabular-nums flex items-center gap-1.5 font-mono text-[11px] text-[var(--ink-3)]">
+                    <Cpu className="h-3 w-3" />
+                    <span>
+                      {formatBytes(sh.private_ram_bytes)} RAM
+                      {sh.vram_bytes > 0 ? ` · ${formatBytes(sh.vram_bytes)} VRAM` : ''}
                     </span>
                   </div>
                 </div>
 
-                <div className="text-[11px] t2 leading-relaxed">
-                  {lang === 'zh_cn' ? sh.reason_zh : sh.reason_en}
+                {/* 4-Dim Transparent Breakdown */}
+                <div className="flex flex-wrap gap-1.5 font-mono">
+                  <span className="qc-badge qc-badge-warn">
+                    {isZh ? `孤儿 +${sh.score_orphan}` : `Orphan +${sh.score_orphan}`}
+                  </span>
+                  <span className="qc-badge qc-badge-accent">
+                    {isZh ? `特征 +${sh.score_signature}` : `Sig +${sh.score_signature}`}
+                  </span>
+                  <span className="qc-badge qc-badge-neutral">
+                    {isZh ? `无窗 +${sh.score_behavior}` : `Headless +${sh.score_behavior}`}
+                  </span>
+                  <span className="qc-badge qc-badge-neutral">
+                    {isZh ? `资源 +${sh.score_resource}` : `Res +${sh.score_resource}`}
+                  </span>
                 </div>
 
-                {sh.cmdline && (
-                  <div className="code-box p-2.5 rounded-xl flex items-start justify-between gap-2">
-                    <div className="text-[11px] font-mono break-all line-clamp-2 selectable">{sh.cmdline}</div>
-                    <CopyButton text={sh.cmdline} lang={lang} onCopied={onCopied} />
+                <div className="relative rounded-[7px] border border-[var(--line)] bg-[var(--bg-code)] p-2.5 pr-9">
+                  <div className="selectable line-clamp-2 font-mono text-[11px] text-[var(--ink-2)]">
+                    {sh.cmdline || sh.identity.normalized_image_path}
                   </div>
-                )}
+                  <div className="absolute top-2 right-2">
+                    <AnimatedCopyButton text={sh.cmdline || sh.process_name} iconOnly />
+                  </div>
+                </div>
               </div>
 
-              <div className="relative z-10 flex gap-2 pt-1">
-                <button
-                  type="button"
-                  onClick={() => void onAddWhitelist(sh.process_name)}
-                  className="btn-glass flex-1 h-9 rounded-xl text-xs font-medium"
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] pt-3">
+                <ActionButton
+                  variant="subtle"
+                  size="xs"
+                  icon={<Plus className="h-3 w-3" />}
+                  onClick={() => void handleWhitelist(sh)}
                 >
-                  {lang === 'zh_cn' ? '加入白名单' : 'Whitelist'}
-                </button>
-                <button
-                  type="button"
-                  disabled={sh.grace_remaining_secs > 0}
-                  onClick={(e) => {
-                    fireClickSpark(e.clientX, e.clientY, theme);
-                    void onReap([sh]);
+                  {isZh ? '加入白名单' : 'Whitelist'}
+                </ActionButton>
+                <ActionButton
+                  variant="warn"
+                  size="xs"
+                  state={reapingPid === sh.identity.pid ? 'loading' : 'idle'}
+                  icon={<Trash2 className="h-3 w-3" />}
+                  onClick={async () => {
+                    setReapingPid(sh.identity.pid);
+                    await reapShadows([sh]);
+                    setReapingPid(null);
                   }}
-                  className="flex-1 h-9 rounded-xl bg-amber-500/20 hover:bg-amber-500/32 disabled:opacity-50 border border-amber-500/45 text-xs font-semibold transition cursor-pointer"
-                  style={{ color: 'var(--accent-amber)' }}
                 >
-                  {sh.grace_remaining_secs > 0
-                    ? `${lang === 'zh_cn' ? '宽限' : 'Grace'} ${sh.grace_remaining_secs}s`
-                    : lang === 'zh_cn'
-                      ? '优雅安全结束'
-                      : 'Graceful End'}
-                </button>
+                  {isZh ? '安全结束' : 'Safe Stop'}
+                </ActionButton>
               </div>
-            </LiquidGlassCard>
-          ))
-        )}
-      </div>
+            </section>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

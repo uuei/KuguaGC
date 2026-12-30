@@ -1,692 +1,536 @@
-import { useEffect, useMemo, useState } from 'react';
-import NumberFlow from '@number-flow/react';
-import { motion } from 'motion/react';
 import {
   ChevronRight,
   Database,
-  Files,
   FolderOpen,
   HardDrive,
   Lock,
   Search,
   Shield,
   Trash2,
+  Upload,
 } from 'lucide-react';
-import {
-  CopyButton,
-  LiquidGlassCard,
-  ScanControlBar,
-  SegmentedControl,
-} from '../components/MotionPrimitives';
-import { fireClickSpark } from '../components/LiquidGlassDefs';
+import { useMemo, useState } from 'react';
+import { SegmentedTabs } from '../components/motion/SegmentedTabs';
+import { ScanThrottleBar } from '../components/shared/ScanThrottleBar';
+import { ActionButton } from '../components/ui/ActionButton';
 import { backend, formatBytes } from '../lib/bridge';
-import type {
-  DiskTreemapNode,
-  DriveInfo,
-  DuplicateGroup,
-  FileLockHolder,
-  ScanIntensity,
-  ScanProgress,
-  UiTheme,
-  KuguaGcConfig,
-} from '../types/api';
+import { cn } from '../lib/cn';
+import { useKuguaStore } from '../stores/useKuguaStore';
+import type { DiskTreemapNode, FileLockHolder, ScanIntensity } from '../types/api';
 
-type UtilityTab = 'dedup' | 'locks' | 'sqlite';
+type DockTab = 'dedup' | 'locks' | 'sqlite';
 
-const TREEMAP_PALETTE = [
-  'linear-gradient(135deg, rgba(14,165,233,0.38), rgba(37,99,235,0.28))',
-  'linear-gradient(135deg, rgba(99,102,241,0.38), rgba(139,92,246,0.28))',
-  'linear-gradient(135deg, rgba(16,185,129,0.36), rgba(20,184,166,0.26))',
-  'linear-gradient(135deg, rgba(245,158,11,0.36), rgba(249,115,22,0.26))',
-  'linear-gradient(135deg, rgba(236,72,153,0.32), rgba(168,85,247,0.24))',
-  'linear-gradient(135deg, rgba(56,189,248,0.30), rgba(14,116,144,0.24))',
+/** Restrained architectural carbon/violet treemap palette — zero neon rainbow slop */
+const TILE_STYLES = [
+  { bg: 'rgba(139, 124, 255, 0.16)', border: 'rgba(139, 124, 255, 0.42)', text: 'var(--accent-bright)', bar: 'var(--accent)' },
+  { bg: 'rgba(139, 124, 255, 0.09)', border: 'var(--line-strong)', text: 'var(--ink-1)', bar: '#9d8eff' },
+  { bg: 'var(--bg-elevated)', border: 'var(--line-strong)', text: 'var(--ink-1)', bar: 'var(--bar-muted-hi)' },
+  { bg: 'var(--bg-elevated)', border: 'var(--line)', text: 'var(--ink-2)', bar: 'var(--bar-muted)' },
+  { bg: 'var(--bg-code)', border: 'var(--line)', text: 'var(--ink-2)', bar: 'var(--bar-muted)' },
+  { bg: 'var(--bg-code)', border: 'var(--line)', text: 'var(--ink-3)', bar: 'var(--bar-muted)' },
 ];
 
-function isProtectedPath(path: string): boolean {
-  const norm = path.replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
-  const protectedPrefixes = [
-    'c:/windows',
-    'c:/program files',
-    'c:/program files (x86)',
-    'c:/programdata',
-    'c:/$recycle.bin',
-    'c:/system volume information',
-    'c:/recovery',
-    '/usr',
-    '/etc',
-    '/bin',
-    '/sbin',
-    '/lib',
-    '/lib64',
-    '/sys',
-    '/proc',
-    '/boot',
-    '/dev',
-  ];
-  if (norm === '' || norm === '/' || /^[a-z]:$/.test(norm)) return true;
-  return protectedPrefixes.some((p) => norm === p || norm.startsWith(`${p}/`));
+function isProtectedOsPath(path: string): boolean {
+  const norm = path.replace(/\//g, '\\').toLowerCase().trim();
+  return (
+    norm.endsWith(':\\') ||
+    norm.includes('\\windows') ||
+    norm.includes('\\program files') ||
+    norm === '/' ||
+    norm.startsWith('/usr') ||
+    norm.startsWith('/etc')
+  );
 }
 
-export function DiskMapPage({
-  config,
-  drives,
-  treemap,
-  duplicates,
-  activeScanKind,
-  scanProgress,
-  theme,
-  onIntensityChange,
-  onStartTreemap,
-  onStartDedup,
-  onPauseToggle,
-  onCancelScan,
-  onRecyclePaths,
-  onVacuumSqlite,
-  onCopied,
-  onNotify,
-}: {
-  config: KuguaGcConfig;
-  drives: DriveInfo[];
-  treemap: DiskTreemapNode | null;
-  duplicates: DuplicateGroup[];
-  activeScanKind: 'idle' | 'cleanup' | 'treemap' | 'dedup';
-  scanProgress: ScanProgress;
-  theme: UiTheme;
-  onIntensityChange: (next: ScanIntensity) => void;
-  onStartTreemap: (root: string, intensity: ScanIntensity) => Promise<void>;
-  onStartDedup: (root: string, minBytes: number, intensity: ScanIntensity) => Promise<void>;
-  onPauseToggle: () => Promise<void>;
-  onCancelScan: () => Promise<void>;
-  onRecyclePaths: (paths: string[], ruleId: string) => Promise<void>;
-  onVacuumSqlite: (path: string) => Promise<void>;
-  onCopied: () => void;
-  onNotify: (msg: string) => void;
-}) {
-  const lang = config.language;
-  const [scanRoot, setScanRoot] = useState<string>(drives[0]?.root || 'C:\\');
-  const [drillPath, setDrillPath] = useState<string[]>([]);
-  const [utilTab, setUtilTab] = useState<UtilityTab>('dedup');
-  const [minDedupMb, setMinDedupMb] = useState<number>(10);
-  const [lockTarget, setLockTarget] = useState('');
+export function DiskMapPage() {
+  const config = useKuguaStore((s) => s.config);
+  const drives = useKuguaStore((s) => s.drives);
+  const treemap = useKuguaStore((s) => s.treemap);
+  const duplicates = useKuguaStore((s) => s.duplicates);
+  const activeScanKind = useKuguaStore((s) => s.activeScanKind);
+  const scanProgress = useKuguaStore((s) => s.scanProgress);
+
+  const startTreemapScan = useKuguaStore((s) => s.startTreemapScan);
+  const startDuplicateScan = useKuguaStore((s) => s.startDuplicateScan);
+  const recyclePaths = useKuguaStore((s) => s.recyclePaths);
+  const scanControl = useKuguaStore((s) => s.scanControl);
+  const pickFolder = useKuguaStore((s) => s.pickFolder);
+  const showToast = useKuguaStore((s) => s.showToast);
+
+  const [drillStack, setDrillStack] = useState<DiskTreemapNode[]>([]);
+  const [dockTab, setDockTab] = useState<DockTab>('dedup');
+  const [lockPath, setLockPath] = useState('');
   const [locks, setLocks] = useState<FileLockHolder[]>([]);
-  const [checkingLocks, setCheckingLocks] = useState(false);
-  const [sqliteTarget, setSqliteTarget] = useState('');
-  const [vacuuming, setVacuuming] = useState(false);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [sqlitePath, setSqlitePath] = useState('');
+  const [sqliteBusy, setSqliteBusy] = useState(false);
+  const [expandedDup, setExpandedDup] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (drives.length > 0 && (!scanRoot || scanRoot === 'C:\\')) {
-      setScanRoot(drives[0].root);
-    }
-  }, [drives]);
+  const lang = config?.language ?? 'zh_cn';
+  const isZh = lang !== 'en_us';
+  const intensity: ScanIntensity = config?.scan_intensity ?? 'balanced';
+  const scanning = activeScanKind === 'treemap' || activeScanKind === 'dedup';
 
-  useEffect(() => {
-    setDrillPath([]);
-  }, [treemap]);
-
-  const currentNode = useMemo(() => {
-    if (!treemap) return null;
-    let node = treemap;
-    for (const seg of drillPath) {
-      const child = node.children.find((c) => c.path === seg);
-      if (!child) break;
-      node = child;
-    }
-    return node;
-  }, [treemap, drillPath]);
-
-  const sortedChildren = useMemo(() => {
-    if (!currentNode) return [];
-    return [...currentNode.children].sort((a, b) => b.size_bytes - a.size_bytes);
-  }, [currentNode]);
-
-  const treemapScanning = activeScanKind === 'treemap';
-  const dedupScanning = activeScanKind === 'dedup';
-  const totalWastedBytes = useMemo(
-    () => duplicates.reduce((s, g) => s + g.wasted_bytes, 0),
-    [duplicates],
+  const currentNode = drillStack.length > 0 ? drillStack[drillStack.length - 1] : treemap;
+  const sortedChildren = useMemo(
+    () => (currentNode ? [...currentNode.children].sort((a, b) => b.size_bytes - a.size_bytes) : []),
+    [currentNode],
   );
+  const topFive = sortedChildren.slice(0, 5);
+  const totalNodeBytes = Math.max(1, currentNode?.size_bytes ?? 1);
+  const breadcrumbs = useMemo(() => (treemap ? [treemap, ...drillStack] : []), [treemap, drillStack]);
 
-  const pickRootFolder = async () => {
-    try {
-      const res = await backend.pickFolder(
-        lang === 'zh_cn' ? '选择要分析的磁盘或文件夹' : 'Select drive or folder to analyze',
-      );
-      if (res.path) setScanRoot(res.path);
-    } catch {
-      onNotify(lang === 'zh_cn' ? '当前环境暂不支持原生目录弹窗，可直接输入路径' : 'Type a path directly in preview mode');
-    }
+  const handleAnalyzeRoot = async (root: string) => {
+    setDrillStack([]);
+    await startTreemapScan(root, intensity);
   };
 
-  const runLockCheck = async () => {
-    if (!lockTarget.trim()) return;
-    setCheckingLocks(true);
-    try {
-      const list = await backend.findFileLocks(lockTarget.trim());
-      setLocks(list);
-      if (list.length === 0) {
-        onNotify(lang === 'zh_cn' ? '未检测到占用该文件的活跃进程' : 'No active processes locking this file');
-      }
-    } catch (e) {
-      onNotify(String(e));
-    } finally {
-      setCheckingLocks(false);
-    }
+  const handleBrowseCustom = async () => {
+    const picked = await pickFolder(isZh ? '选择要分析的目录' : 'Select Folder');
+    if (picked) await handleAnalyzeRoot(picked);
   };
 
-  const runSqliteVacuum = async () => {
-    if (!sqliteTarget.trim()) return;
-    setVacuuming(true);
-    try {
-      await onVacuumSqlite(sqliteTarget.trim());
-    } finally {
-      setVacuuming(false);
-    }
+  const handleBrowseDedup = async () => {
+    const picked = await pickFolder(isZh ? '选择去重扫描目录' : 'Select Folder for BLAKE3 Dedup');
+    if (picked) await startDuplicateScan(picked, 1024 * 1024, intensity);
   };
 
   return (
-    <div className="space-y-4">
-      {/* Row 1: Local Drives Overview Cards */}
-      {drives.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-          {drives.map((d) => {
-            const pct = d.total_bytes > 0 ? Math.round((d.used_bytes / d.total_bytes) * 100) : 0;
-            const active = scanRoot.toLowerCase() === d.root.toLowerCase();
-            const r = 20;
-            const circ = 2 * Math.PI * r;
-            const ringColor = pct > 88 ? '#F43F5E' : pct > 72 ? '#F59E0B' : '#38BDF8';
-            return (
-              <button
-                key={d.root}
-                type="button"
-                onClick={() => {
-                  setScanRoot(d.root);
-                  void onStartTreemap(d.root, config.scan_intensity);
-                }}
-                className={`liquid-glass p-3.5 text-left flex items-center gap-3 cursor-pointer ${
-                  active ? 'ring-1 ring-sky-400/65' : ''
-                }`}
-              >
-                <div className="relative z-10 w-12 h-12 shrink-0 flex items-center justify-center">
-                  <svg viewBox="0 0 48 48" className="w-full h-full -rotate-90">
-                    <circle cx="24" cy="24" r={r} fill="none" stroke="var(--ring-track)" strokeWidth="4.5" />
-                    <circle
-                      cx="24"
-                      cy="24"
-                      r={r}
-                      fill="none"
-                      stroke={ringColor}
-                      strokeWidth="4.5"
-                      strokeLinecap="round"
-                      strokeDasharray={circ}
-                      strokeDashoffset={circ * (1 - pct / 100)}
-                    />
-                  </svg>
-                  <span className="absolute text-[10px] font-bold font-mono t1">{pct}%</span>
-                </div>
-                <div className="relative z-10 min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-sm font-bold t1 truncate">
-                      {d.root} {d.label ? `(${d.label})` : ''}
-                    </span>
-                    <span className="text-[10px] font-mono t3 uppercase">{d.file_system}</span>
-                  </div>
-                  <div className="text-[11px] t2 font-mono mt-0.5">
-                    {formatBytes(d.used_bytes)} / {formatBytes(d.total_bytes)}
-                  </div>
-                  <div className="text-[10px] font-mono" style={{ color: 'var(--accent-emerald)' }}>
-                    {lang === 'zh_cn' ? '可用' : 'Free'} {formatBytes(d.available_bytes)}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Row 2: Controllable Path + Intensity + Progress Bar */}
-      <LiquidGlassCard className="p-4 space-y-3.5">
-        <div className="relative z-10 flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2 flex-1 min-w-[240px]">
-            <HardDrive size={16} style={{ color: 'var(--accent-blue)' }} className="shrink-0" />
-            <input
-              value={scanRoot}
-              onChange={(e) => setScanRoot(e.target.value)}
-              placeholder={lang === 'zh_cn' ? '输入盘符或目录路径，例如 C:\\Users' : 'Drive or directory path…'}
-              className="glass-input h-9 flex-1 px-3 rounded-xl text-xs font-mono"
-            />
-          </div>
-          <button
-            type="button"
-            onClick={() => void pickRootFolder()}
-            className="btn-glass h-9 px-3 rounded-xl text-xs font-medium flex items-center gap-1.5"
-          >
-            <FolderOpen size={14} />
-            <span>{lang === 'zh_cn' ? '浏览目录…' : 'Browse…'}</span>
-          </button>
-          <button
-            type="button"
-            disabled={treemapScanning || dedupScanning || !scanRoot.trim()}
-            onClick={(e) => {
-              fireClickSpark(e.clientX, e.clientY, theme);
-              void onStartTreemap(scanRoot.trim(), config.scan_intensity);
-            }}
-            className="btn-primary shimmer-bar h-9 px-4 rounded-xl text-xs font-semibold flex items-center gap-1.5"
-          >
-            <Search size={14} />
-            <span>{treemapScanning ? (lang === 'zh_cn' ? '分析中…' : 'Analyzing…') : lang === 'zh_cn' ? '可控分析空间' : 'Analyze Space'}</span>
-          </button>
+    <div className="space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="m-0 text-[16px] font-semibold tracking-[-0.015em] text-[var(--ink-1)]">
+            {isZh ? '磁盘空间热力分析' : 'Disk Space Analysis'}
+          </h1>
+          <p className="mt-0.5 text-[12px] text-[var(--ink-3)]">
+            {isZh
+              ? '可控限速扫描 · 可下钻空间矩阵 · BLAKE3 去重、文件占用雷达与 SQLite 压缩'
+              : 'Throttled space scan · Drillable matrix · BLAKE3 dedup, lock radar & SQLite vacuum'}
+          </p>
         </div>
 
-        <ScanControlBar
-          id="diskmap-scan-intensity"
-          lang={lang}
-          intensity={config.scan_intensity}
-          running={treemapScanning}
-          progress={scanProgress}
-          idleHint={
-            treemap
-              ? lang === 'zh_cn'
-                ? `已分析 ${treemap.path} · 共 ${formatBytes(treemap.size_bytes)}（${treemap.file_count.toLocaleString()} 个文件）· 自动跳过 WinSxS 硬链接黑洞`
-                : `Analyzed ${treemap.path} · ${formatBytes(treemap.size_bytes)} (${treemap.file_count.toLocaleString()} files)`
-              : lang === 'zh_cn'
-                ? '点击上方磁盘卡片或「可控分析空间」· 随时可暂停或立即停止，停止后自动保留已扫描结果'
-                : 'Click a drive card or Analyze Space — pause or stop anytime with partial results preserved'
-          }
-          onIntensityChange={onIntensityChange}
-          onPauseToggle={() => void onPauseToggle()}
-          onCancel={() => void onCancelScan()}
-        />
-      </LiquidGlassCard>
+        <span className="qc-badge qc-badge-ok">
+          <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok)]" />
+          {isZh ? 'NTFS $MFT 引擎就绪' : 'NTFS $MFT Ready'}
+        </span>
+      </div>
 
-      {/* Row 3: Interactive Drill-Down Treemap + Top Folders Direct Recycle */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <LiquidGlassCard className="lg:col-span-7 p-4 space-y-3">
-          <div className="relative z-10 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1 text-xs flex-wrap">
-              <button
-                type="button"
-                onClick={() => setDrillPath([])}
-                className="font-semibold hover:underline cursor-pointer"
-                style={{ color: 'var(--accent-blue)' }}
-              >
-                {treemap?.name || (lang === 'zh_cn' ? '空间分布热力图' : 'Space Treemap')}
-              </button>
-              {drillPath.map((p, idx) => {
-                const segName = p.split(/[\\/]/).filter(Boolean).pop() || p;
-                return (
-                  <span key={p} className="flex items-center gap-1 t2">
-                    <ChevronRight size={12} className="t3" />
-                    <button
-                      type="button"
-                      onClick={() => setDrillPath(drillPath.slice(0, idx + 1))}
-                      className="hover:underline cursor-pointer"
-                    >
-                      {segName}
-                    </button>
+      {/* Unified 3-Col Drive Strip */}
+      <section className="qc-panel grid grid-cols-1 divide-y divide-[var(--line)] overflow-hidden md:grid-cols-3 md:divide-x md:divide-y-0">
+        {drives.slice(0, 2).map((drv, idx) => {
+          const usedPct = drv.total_bytes > 0 ? Math.round((drv.used_bytes / drv.total_bytes) * 100) : 0;
+          return (
+            <div key={drv.root} className="flex flex-col justify-between gap-3 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-[var(--ink-1)]">
+                  <HardDrive className="h-3.5 w-3.5 shrink-0 text-[var(--ink-3)]" />
+                  <span className="truncate">{drv.root}</span>
+                </span>
+                <span className="tabular-nums font-mono text-[11px] text-[var(--ink-3)]">
+                  {usedPct}% · {drv.file_system}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="tabular-nums font-mono text-[13px] font-semibold text-[var(--ink-1)]">
+                    {formatBytes(drv.used_bytes)} <span className="text-[var(--ink-3)]">/ {formatBytes(drv.total_bytes)}</span>
                   </span>
+                  <ActionButton
+                    variant={idx === 0 ? 'stark' : 'subtle'}
+                    size="xs"
+                    onClick={() => void handleAnalyzeRoot(drv.root)}
+                  >
+                    {idx === 0 ? (isZh ? '一键分析' : 'Analyze') : isZh ? '扫描' : 'Scan'}
+                  </ActionButton>
+                </div>
+                <div className="h-[4px] w-full overflow-hidden rounded-full bg-[var(--bg-track)]">
+                  <div
+                    className="h-full rounded-full"
+                    style={{
+                      width: `${usedPct}%`,
+                      background: idx === 0 ? 'var(--accent)' : 'var(--bar-muted-hi)',
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          );
+        })}
+
+        <div className="flex flex-col justify-between gap-3 p-4">
+          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--ink-1)]">
+            <FolderOpen className="h-3.5 w-3.5 text-[var(--ink-3)]" />
+            <span>{isZh ? '自定义目录分析' : 'Custom Folder'}</span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-[11.5px] text-[var(--ink-3)]">
+              {isZh ? '选择任意文件夹按需定位大文件' : 'Inspect any directory on demand'}
+            </span>
+            <ActionButton
+              variant="subtle"
+              size="xs"
+              icon={<FolderOpen className="h-3 w-3" />}
+              onClick={() => void handleBrowseCustom()}
+            >
+              {isZh ? '浏览目录' : 'Browse'}
+            </ActionButton>
+          </div>
+        </div>
+      </section>
+
+      {/* Throttle Control */}
+      <section className="qc-panel px-4 py-2.5">
+        <ScanThrottleBar
+          id="diskmap-intensity-qc"
+          lang={lang}
+          intensity={intensity}
+          onIntensityChange={(next) => void scanControl('set_intensity', next)}
+          scanning={scanning}
+          progress={scanProgress}
+          onPauseResume={() => void scanControl(scanProgress?.paused ? 'resume' : 'pause')}
+          onCancel={() => void scanControl('cancel')}
+        />
+      </section>
+
+      {/* Middle Split: Treemap Matrix + Top 5 Directories */}
+      <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+        <section className="qc-panel p-4 lg:col-span-7">
+          <div className="mb-3 flex flex-wrap items-center gap-1 rounded-[7px] border border-[var(--line)] bg-[var(--bg-code)] px-3 py-1.5 font-mono text-[11.5px]">
+            {breadcrumbs.length === 0 ? (
+              <span className="text-[var(--ink-3)]">
+                {isZh ? '点击上方磁盘「一键分析」或浏览文件夹生成空间分布矩阵' : 'Click Analyze above to build space matrix'}
+              </span>
+            ) : (
+              breadcrumbs.map((node, idx) => (
+                <button
+                  key={`${node.path}-${idx}`}
+                  type="button"
+                  onClick={() => setDrillStack(idx === 0 ? [] : drillStack.slice(0, idx))}
+                  className={cn(
+                    'inline-flex cursor-pointer items-center gap-1 transition-colors',
+                    idx === breadcrumbs.length - 1
+                      ? 'font-semibold text-[var(--ink-1)]'
+                      : 'text-[var(--ink-3)] hover:text-[var(--accent-bright)]',
+                  )}
+                >
+                  {idx > 0 && <ChevronRight className="h-3 w-3 text-[var(--ink-muted)]" />}
+                  <span>{node.name}</span>
+                </button>
+              ))
+            )}
+          </div>
+
+          {sortedChildren.length === 0 ? (
+            <div className="flex h-[264px] flex-col items-center justify-center rounded-[8px] border border-dashed border-[var(--line)] bg-[var(--bg-code)] p-6 text-center">
+              <HardDrive className="mb-2 h-6 w-6 text-[var(--ink-3)]" />
+              <div className="text-[13px] font-medium text-[var(--ink-1)]">
+                {isZh ? '等待空间扫描' : 'Ready to Analyze'}
+              </div>
+              {drives[0] && (
+                <div className="mt-3">
+                  <ActionButton variant="stark" size="sm" onClick={() => void handleAnalyzeRoot(drives[0].root)}>
+                    {isZh ? `分析 ${drives[0].root}` : `Analyze ${drives[0].root}`}
+                  </ActionButton>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="grid h-[264px] grid-cols-12 grid-rows-6 gap-2">
+              {sortedChildren.slice(0, 6).map((child, idx) => {
+                const st = TILE_STYLES[idx % TILE_STYLES.length];
+                const span =
+                  idx === 0
+                    ? 'col-span-5 row-span-6'
+                    : idx === 1
+                      ? 'col-span-4 row-span-3'
+                      : idx === 2
+                        ? 'col-span-3 row-span-3'
+                        : idx === 3
+                          ? 'col-span-3 row-span-3'
+                          : idx === 4
+                            ? 'col-span-2 row-span-3'
+                            : 'col-span-2 row-span-3';
+                const canDrill = child.is_dir && child.children.length > 0;
+                return (
+                  <button
+                    key={child.path}
+                    type="button"
+                    onClick={() => {
+                      if (canDrill) setDrillStack((s) => [...s, child]);
+                    }}
+                    className={cn(
+                      'flex flex-col justify-between overflow-hidden rounded-[8px] p-3 text-left transition-colors hover:border-[var(--accent)]',
+                      span,
+                      canDrill ? 'cursor-pointer' : 'cursor-default',
+                    )}
+                    style={{ background: st.bg, border: `1px solid ${st.border}` }}
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate text-[12.5px] font-semibold text-[var(--ink-1)]">
+                        {child.name}
+                      </div>
+                      <div className="tabular-nums mt-0.5 font-mono text-[13px] font-semibold" style={{ color: st.text }}>
+                        {formatBytes(child.size_bytes)}
+                      </div>
+                    </div>
+                    <div className="truncate font-mono text-[10px] text-[var(--ink-3)]">
+                      {child.file_count.toLocaleString()} {isZh ? '文件' : 'files'}
+                    </div>
+                  </button>
                 );
               })}
             </div>
-            {currentNode && (
-              <span className="text-xs font-mono font-bold t1 shrink-0">
-                {formatBytes(currentNode.size_bytes)}
-              </span>
-            )}
+          )}
+        </section>
+
+        <section className="qc-panel p-4 lg:col-span-5">
+          <div className="mb-3 text-[12.5px] font-semibold text-[var(--ink-1)]">
+            {isZh ? '高占用目录排行 Top 5' : 'Top 5 Space Consumers'}
           </div>
 
-          <div className="relative z-10">
-            {!currentNode || sortedChildren.length === 0 ? (
-              <div className="glass-sub h-[270px] rounded-2xl flex flex-col items-center justify-center text-center p-6 gap-2">
-                <HardDrive size={26} style={{ color: 'var(--accent-blue)' }} />
-                <div className="text-sm font-semibold t1">
-                  {lang === 'zh_cn' ? '交互式磁盘空间热力图' : 'Interactive Disk Space Treemap'}
-                </div>
-                <div className="text-xs t3 max-w-sm">
-                  {lang === 'zh_cn'
-                    ? '选择任意本地磁盘或目录开始可控扫描，支持逐层下钻查看大目录占用，并对非系统目录直接安全移入回收站。'
-                    : 'Scan any drive or directory to drill down interactively and recycle bloated folders safely.'}
-                </div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-12 auto-rows-[78px] gap-2 min-h-[270px]">
-                {sortedChildren.slice(0, 9).map((child, idx) => {
-                  const share =
-                    currentNode.size_bytes > 0
-                      ? Math.max(1, Math.round((child.size_bytes / currentNode.size_bytes) * 100))
-                      : 0;
-                  const spanCls =
-                    idx === 0
-                      ? 'col-span-6 row-span-2'
-                      : idx === 1
-                        ? 'col-span-6 row-span-2'
-                        : idx < 5
-                          ? 'col-span-4 row-span-1'
-                          : 'col-span-3 row-span-1';
-                  return (
-                    <motion.button
-                      key={child.path}
-                      layout
-                      type="button"
-                      onClick={() => {
-                        if (child.is_dir && child.children.length > 0) {
-                          setDrillPath((prev) => [...prev, child.path]);
-                        }
-                      }}
-                      style={{
-                        background: TREEMAP_PALETTE[idx % TREEMAP_PALETTE.length],
-                        borderColor: 'var(--glass-border)',
-                      }}
-                      className={`${spanCls} rounded-2xl border p-3 text-left flex flex-col justify-between overflow-hidden transition hover:brightness-110 ${
-                        child.is_dir && child.children.length > 0 ? 'cursor-pointer' : 'cursor-default'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-1">
-                        <span className="text-xs font-bold t1 truncate">{child.name}</span>
-                        <span className="text-[10px] font-mono t2 shrink-0">{share}%</span>
-                      </div>
-                      <div className="flex items-baseline justify-between gap-1">
-                        <span className="text-sm font-bold font-mono t1">
-                          {formatBytes(child.size_bytes)}
-                        </span>
-                        {child.is_dir && child.children.length > 0 && (
-                          <span className="text-[10px] t2">
-                            {lang === 'zh_cn' ? '点击下钻' : 'Drill →'}
-                          </span>
-                        )}
-                      </div>
-                    </motion.button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </LiquidGlassCard>
-
-        {/* Top Folders with Direct Safe Recycle Bin Action */}
-        <LiquidGlassCard className="lg:col-span-5 p-4 space-y-3">
-          <div className="relative z-10 flex items-center justify-between">
-            <span className="text-sm font-semibold t1">
-              {lang === 'zh_cn' ? '大目录排行（支持直接清存储）' : 'Top Folders (Direct Recycle)'}
-            </span>
-            <span className="text-[11px] t3">
-              {lang === 'zh_cn' ? '系统核心目录自动上锁' : 'OS dirs locked'}
-            </span>
-          </div>
-
-          <div className="relative z-10 space-y-2 max-h-[270px] overflow-y-auto pr-1">
-            {sortedChildren.length === 0 ? (
-              <div className="glass-sub p-6 rounded-2xl text-center text-xs t3">
-                {lang === 'zh_cn' ? '扫描完成后在此列出最大目录与一键移入回收站按钮' : 'Top directories appear here after analysis'}
-              </div>
-            ) : (
-              sortedChildren.slice(0, 12).map((child) => {
-                const locked = isProtectedPath(child.path);
-                const share =
-                  currentNode && currentNode.size_bytes > 0
-                    ? Math.min(100, (child.size_bytes / currentNode.size_bytes) * 100)
-                    : 0;
+          {topFive.length === 0 ? (
+            <div className="flex h-[256px] items-center justify-center text-[12px] text-[var(--ink-3)]">
+              {isZh ? '分析完成后在此列出 Top 5 高占用目录' : 'Top 5 folders appear after analysis'}
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {topFive.map((item, idx) => {
+                const st = TILE_STYLES[idx % TILE_STYLES.length];
+                const pct = Math.min(100, (item.size_bytes / totalNodeBytes) * 100);
+                const locked = isProtectedOsPath(item.path);
                 return (
-                  <div key={child.path} className="glass-sub p-2.5 rounded-xl space-y-1.5">
+                  <div key={item.path} className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold t1 truncate">{child.name}</div>
-                        <div className="text-[10px] font-mono t3 truncate">{child.path}</div>
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="tabular-nums font-mono text-[11px] text-[var(--ink-3)]">
+                          0{idx + 1}
+                        </span>
+                        <span title={item.path} className="truncate font-mono text-[11.5px] text-[var(--ink-1)]">
+                          {item.path}
+                        </span>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="text-xs font-bold font-mono t1">
-                          {formatBytes(child.size_bytes)}
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="tabular-nums font-mono text-[11.5px] font-semibold text-[var(--ink-1)]">
+                          {formatBytes(item.size_bytes)}
                         </span>
                         {locked ? (
-                          <span
-                            className="px-2 py-0.5 rounded-lg text-[10px] font-medium bg-emerald-500/15 border border-emerald-500/35 flex items-center gap-1"
-                            style={{ color: 'var(--accent-emerald)' }}
-                          >
-                            <Shield size={10} />
-                            {lang === 'zh_cn' ? '系统保护' : 'Protected'}
-                          </span>
+                          <Shield className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
                         ) : (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              fireClickSpark(e.clientX, e.clientY, theme);
-                              void onRecyclePaths([child.path], 'diskmap-direct-recycle');
-                            }}
-                            className="btn-danger px-2 py-0.5 rounded-lg text-[10px] font-semibold flex items-center gap-1"
+                            title={isZh ? '安全移入回收站' : 'Send to Recycle Bin'}
+                            onClick={() => void recyclePaths([item.path], 'diskmap.direct_recycle')}
+                            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-[5px] border border-[var(--line)] bg-[var(--bg-elevated)] text-[var(--ink-3)] hover:border-[var(--danger-border)] hover:text-[var(--danger)]"
                           >
-                            <Trash2 size={10} />
-                            <span>{lang === 'zh_cn' ? '回收站' : 'Recycle'}</span>
+                            <Trash2 className="h-3 w-3" />
                           </button>
                         )}
                       </div>
                     </div>
-                    <div className="h-1.5 rounded-full overflow-hidden" style={{ background: 'var(--track-bg)' }}>
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-sky-500 to-indigo-500"
-                        style={{ width: `${Math.max(3, share)}%` }}
-                      />
+                    <div className="flex items-center gap-2 pl-6">
+                      <div className="h-[4px] flex-1 overflow-hidden rounded-full bg-[var(--bg-track)]">
+                        <div className="h-full rounded-full" style={{ width: `${Math.max(4, pct)}%`, background: st.bar }} />
+                      </div>
+                      <span className="tabular-nums w-9 text-right font-mono text-[10.5px] text-[var(--ink-3)]">
+                        {pct.toFixed(1)}%
+                      </span>
                     </div>
                   </div>
                 );
-              })
-            )}
-          </div>
-        </LiquidGlassCard>
+              })}
+            </div>
+          )}
+        </section>
       </div>
 
-      {/* Row 4: 3-Tab Utility Dock (BLAKE3 Dedup, File Lock Radar, SQLite VACUUM) */}
-      <LiquidGlassCard className="p-4 space-y-3.5">
-        <div className="relative z-10 flex flex-wrap items-center justify-between gap-3">
-          <SegmentedControl<UtilityTab>
-            id="diskmap-utility-dock"
-            value={utilTab}
-            onChange={setUtilTab}
-            options={[
-              {
-                value: 'dedup',
-                label: (
-                  <>
-                    <Files size={12} />
-                    {lang === 'zh_cn' ? 'BLAKE3 重复文件猎手' : 'BLAKE3 Duplicates'}
-                  </>
-                ),
-              },
-              {
-                value: 'locks',
-                label: (
-                  <>
-                    <Lock size={12} />
-                    {lang === 'zh_cn' ? '文件占用解锁雷达' : 'File Lock Radar'}
-                  </>
-                ),
-              },
-              {
-                value: 'sqlite',
-                label: (
-                  <>
-                    <Database size={12} />
-                    {lang === 'zh_cn' ? 'SQLite 无损压缩' : 'SQLite VACUUM'}
-                  </>
-                ),
-              },
-            ]}
-          />
-          {utilTab === 'dedup' && duplicates.length > 0 && (
-            <div className="text-xs font-mono font-bold flex items-baseline gap-1" style={{ color: 'var(--accent-amber)' }}>
-              <span>{lang === 'zh_cn' ? '可省重复空间' : 'Wasted'}</span>
-              <NumberFlow value={Number((totalWastedBytes / (1024 ** 2)).toFixed(1))} />
-              <span>MiB ({duplicates.length})</span>
+      {/* Bottom Tool Dock */}
+      <section className="qc-panel p-4">
+        <SegmentedTabs<DockTab>
+          id="diskmap-dock-qc"
+          variant="underline"
+          value={dockTab}
+          onChange={setDockTab}
+          options={[
+            { value: 'dedup', label: isZh ? 'BLAKE3 重复文件查找' : 'BLAKE3 Duplicates', badge: duplicates.length },
+            { value: 'locks', label: isZh ? '文件占用雷达' : 'File Lock Radar' },
+            { value: 'sqlite', label: isZh ? 'SQLite 无损压缩' : 'SQLite Vacuum' },
+          ]}
+        />
+
+        <div className="mt-3.5">
+          {dockTab === 'dedup' && (
+            <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+              <button
+                type="button"
+                onClick={() => void handleBrowseDedup()}
+                className="flex cursor-pointer flex-col items-center justify-center gap-1.5 rounded-[9px] border border-dashed border-[var(--line-strong)] bg-[var(--bg-code)] p-4 text-center transition-colors hover:border-[var(--accent)] lg:col-span-4"
+              >
+                <Upload className="h-5 w-5 text-[var(--accent-bright)]" />
+                <div className="text-[12.5px] font-medium text-[var(--ink-1)]">
+                  {isZh ? '选择目录执行 BLAKE3 去重' : 'Select Folder for BLAKE3 Dedup'}
+                </div>
+                <div className="text-[11px] text-[var(--ink-3)]">
+                  {isZh ? '大小预筛 + BLAKE3 哈希零误删比对' : 'Size pre-filter + BLAKE3 hash verification'}
+                </div>
+              </button>
+
+              <div className="space-y-2 lg:col-span-8">
+                {duplicates.length === 0 ? (
+                  <div className="flex h-full min-h-[96px] items-center justify-center rounded-[9px] border border-[var(--line)] bg-[var(--bg-code)] px-4 text-[12px] text-[var(--ink-3)]">
+                    {isZh ? '选择下载、模型或项目目录查找完全一致的重复大文件，保留 1 份回收其余副本' : 'Scan folders for identical duplicate files'}
+                  </div>
+                ) : (
+                  duplicates.slice(0, 6).map((grp) => {
+                    const firstName = grp.paths[0]?.split(/[\\/]/).pop() ?? grp.hash_hex.slice(0, 10);
+                    const open = expandedDup === grp.hash_hex;
+                    return (
+                      <div key={grp.hash_hex} className="qc-inset px-3.5 py-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1 text-[12.5px]">
+                            <span className="font-medium text-[var(--ink-1)]">{firstName}</span>
+                            <span className="tabular-nums mx-2 font-mono text-[11.5px] font-semibold text-[var(--accent-bright)]">
+                              {formatBytes(grp.wasted_bytes)}
+                            </span>
+                            <span className="text-[11px] text-[var(--ink-3)]">
+                              {grp.paths.length} {isZh ? '份' : 'copies'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <ActionButton
+                              size="xs"
+                              variant="subtle"
+                              icon={<Trash2 className="h-3 w-3" />}
+                              onClick={() => void recyclePaths(grp.paths.slice(1), 'dedup.blake3_keep_one')}
+                            >
+                              {isZh ? '保留 1 份' : 'Keep 1'}
+                            </ActionButton>
+                            <ActionButton
+                              size="xs"
+                              variant="subtle"
+                              onClick={() => setExpandedDup(open ? null : grp.hash_hex)}
+                            >
+                              {open ? (isZh ? '收起' : 'Hide') : isZh ? '路径' : 'Paths'}
+                            </ActionButton>
+                          </div>
+                        </div>
+                        {open && (
+                          <div className="mt-2 space-y-1 border-t border-[var(--line)] pt-2 font-mono text-[10.5px] text-[var(--ink-3)]">
+                            {grp.paths.map((p, idx) => (
+                              <div key={p} className="truncate">
+                                {idx === 0 ? '[KEEP] ' : '[DUP]  '}
+                                {p}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+
+          {dockTab === 'locks' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <input
+                  id="diskmap-lock-path"
+                  name="lockPath"
+                  type="text"
+                  value={lockPath}
+                  onChange={(e) => setLockPath(e.target.value)}
+                  placeholder={isZh ? '输入被占用的文件完整路径...' : 'Enter full path of locked file...'}
+                  className="qc-input h-8 flex-1 px-3"
+                />
+                <ActionButton
+                  variant="stark"
+                  size="sm"
+                  state={lockBusy ? 'loading' : 'idle'}
+                  icon={<Search className="h-3.5 w-3.5" />}
+                  onClick={async () => {
+                    if (!lockPath.trim()) return;
+                    setLockBusy(true);
+                    try {
+                      const res = await backend.findFileLocks(lockPath.trim());
+                      setLocks(res);
+                      showToast(
+                        res.length
+                          ? isZh
+                            ? `发现 ${res.length} 个占用进程`
+                            : `Found ${res.length} lock holders`
+                          : isZh
+                            ? '未发现占用进程'
+                            : 'No locks found',
+                        'info',
+                      );
+                    } catch (err) {
+                      showToast(String(err), 'warn');
+                    } finally {
+                      setLockBusy(false);
+                    }
+                  }}
+                >
+                  {isZh ? '查找占用进程' : 'Find Locks'}
+                </ActionButton>
+              </div>
+              {locks.length > 0 && (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {locks.map((l) => (
+                    <div key={l.pid} className="qc-inset flex items-center justify-between px-3 py-2 text-[12px]">
+                      <span className="flex items-center gap-2 font-medium text-[var(--ink-1)]">
+                        <Lock className="h-3.5 w-3.5 text-[var(--warn)]" />
+                        {l.process_name} (PID {l.pid})
+                      </span>
+                      <span className="font-mono text-[11px] text-[var(--ink-3)]">{l.app_type}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {dockTab === 'sqlite' && (
+            <div className="flex flex-wrap gap-2">
+              <input
+                id="diskmap-sqlite-path"
+                name="sqlitePath"
+                type="text"
+                value={sqlitePath}
+                onChange={(e) => setSqlitePath(e.target.value)}
+                placeholder={isZh ? '输入 SQLite 数据库路径（如 History / state.vscdb）...' : 'Enter SQLite path...'}
+                className="qc-input h-8 flex-1 px-3"
+              />
+              <ActionButton
+                variant="stark"
+                size="sm"
+                state={sqliteBusy ? 'loading' : 'idle'}
+                icon={<Database className="h-3.5 w-3.5" />}
+                onClick={async () => {
+                  if (!sqlitePath.trim()) return;
+                  setSqliteBusy(true);
+                  try {
+                    const rep = await backend.vacuumSqlite(sqlitePath.trim());
+                    showToast(
+                      isZh
+                        ? `SQLite VACUUM 完成，无损回收 ${formatBytes(rep.total_bytes_reclaimed)}`
+                        : `Reclaimed ${formatBytes(rep.total_bytes_reclaimed)}`,
+                      'success',
+                    );
+                  } catch (err) {
+                    showToast(String(err), 'warn');
+                  } finally {
+                    setSqliteBusy(false);
+                  }
+                }}
+              >
+                {isZh ? '无损 VACUUM' : 'Lossless VACUUM'}
+              </ActionButton>
             </div>
           )}
         </div>
-
-        {utilTab === 'dedup' && (
-          <div className="relative z-10 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-              <div className="flex items-center gap-2 text-xs t2">
-                <span>{lang === 'zh_cn' ? '最小检测体积' : 'Min file size'}:</span>
-                <SegmentedControl<string>
-                  id="dedup-min-size"
-                  value={String(minDedupMb)}
-                  onChange={(v) => setMinDedupMb(Number(v))}
-                  options={[
-                    { value: '1', label: '1 MiB' },
-                    { value: '10', label: '10 MiB' },
-                    { value: '50', label: '50 MiB' },
-                  ]}
-                />
-              </div>
-              <button
-                type="button"
-                disabled={dedupScanning || treemapScanning || !scanRoot.trim()}
-                onClick={(e) => {
-                  fireClickSpark(e.clientX, e.clientY, theme);
-                  void onStartDedup(scanRoot.trim(), minDedupMb * 1024 * 1024, config.scan_intensity);
-                }}
-                className="btn-primary h-9 px-4 rounded-xl text-xs font-semibold"
-              >
-                {dedupScanning
-                  ? lang === 'zh_cn'
-                    ? 'BLAKE3 哈希比对中…'
-                    : 'Hashing with BLAKE3…'
-                  : lang === 'zh_cn'
-                    ? `扫描 ${scanRoot} 重复大文件`
-                    : `Find Duplicates in ${scanRoot}`}
-              </button>
-            </div>
-
-            {dedupScanning && (
-              <ScanControlBar
-                id="dedup-scan-intensity"
-                lang={lang}
-                intensity={config.scan_intensity}
-                running={dedupScanning}
-                progress={scanProgress}
-                idleHint=""
-                onIntensityChange={onIntensityChange}
-                onPauseToggle={() => void onPauseToggle()}
-                onCancel={() => void onCancelScan()}
-              />
-            )}
-
-            <div className="space-y-2 max-h-[240px] overflow-y-auto pr-1">
-              {duplicates.length === 0 ? (
-                <div className="glass-sub p-4 rounded-xl text-xs t3 text-center">
-                  {lang === 'zh_cn'
-                    ? '采用「按体积初筛 → 首尾 4KB 采样 → 完整 BLAKE3 流式哈希」三段式验证，绝不误判，且受低扰扫描强度控制。'
-                    : '3-stage verification (size → 4KB edge hash → full BLAKE3 streaming) with controllable I/O throttling.'}
-                </div>
-              ) : (
-                duplicates.map((g) => (
-                  <div key={g.hash_hex} className="glass-sub p-3 rounded-xl space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className="font-mono font-bold t1">
-                          {formatBytes(g.file_size_bytes)} × {g.paths.length}
-                        </span>
-                        <span className="font-mono text-[11px]" style={{ color: 'var(--accent-amber)' }}>
-                          {lang === 'zh_cn' ? `浪费 ${formatBytes(g.wasted_bytes)}` : `Wastes ${formatBytes(g.wasted_bytes)}`}
-                        </span>
-                        <span className="text-[10px] font-mono t3">#{g.hash_hex.slice(0, 12)}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          fireClickSpark(e.clientX, e.clientY, theme);
-                          const extras = g.paths.slice(1).filter((p) => !isProtectedPath(p));
-                          if (extras.length > 0) {
-                            void onRecyclePaths(extras, 'blake3-dedup');
-                          }
-                        }}
-                        className="btn-danger px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1"
-                      >
-                        <Trash2 size={11} />
-                        <span>
-                          {lang === 'zh_cn'
-                            ? `保留第 1 份，清理其余 (${g.paths.length - 1})`
-                            : `Keep 1, Recycle ${g.paths.length - 1}`}
-                        </span>
-                      </button>
-                    </div>
-                    <div className="space-y-1">
-                      {g.paths.map((p, idx) => (
-                        <div key={p} className="flex items-center justify-between gap-2 text-[11px]">
-                          <span className="font-mono t2 truncate selectable">
-                            {idx === 0 ? '★ ' : '• '}
-                            {p}
-                          </span>
-                          <CopyButton text={p} lang={lang} onCopied={onCopied} />
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        )}
-
-        {utilTab === 'locks' && (
-          <div className="relative z-10 space-y-3">
-            <div className="flex gap-2">
-              <input
-                value={lockTarget}
-                onChange={(e) => setLockTarget(e.target.value)}
-                placeholder={lang === 'zh_cn' ? '粘贴被占用无法删除的文件路径…' : 'Paste locked file path…'}
-                className="glass-input h-9 flex-1 px-3 rounded-xl text-xs font-mono"
-              />
-              <button
-                type="button"
-                disabled={checkingLocks || !lockTarget.trim()}
-                onClick={() => void runLockCheck()}
-                className="btn-primary h-9 px-4 rounded-xl text-xs font-semibold"
-              >
-                {checkingLocks ? (lang === 'zh_cn' ? '探测中…' : 'Checking…') : lang === 'zh_cn' ? '探测占用进程' : 'Find Lock Holders'}
-              </button>
-            </div>
-            {locks.length > 0 && (
-              <div className="space-y-1.5">
-                {locks.map((h) => (
-                  <div
-                    key={`${h.pid}-${h.process_name}`}
-                    className="glass-sub px-3 py-2 rounded-xl flex items-center justify-between text-xs"
-                  >
-                    <span className="font-semibold t1">
-                      {h.process_name} <span className="font-mono t3">PID {h.pid}</span>
-                    </span>
-                    <span className="t3">{h.app_type}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {utilTab === 'sqlite' && (
-          <div className="relative z-10 space-y-3">
-            <div className="text-xs t2">
-              {lang === 'zh_cn'
-                ? '对闲置的 Chrome / VS Code / Cursor / 应用本地 SQLite 数据库先检查文件占用，再执行无损 VACUUM 瘦身，绝不破坏正在写入的库。'
-                : 'Checks file locks first and performs lossless SQLite VACUUM compaction on idle databases.'}
-            </div>
-            <div className="flex gap-2">
-              <input
-                value={sqliteTarget}
-                onChange={(e) => setSqliteTarget(e.target.value)}
-                placeholder={lang === 'zh_cn' ? '输入 .db / .sqlite 文件完整路径…' : 'Full path to .db / .sqlite file…'}
-                className="glass-input h-9 flex-1 px-3 rounded-xl text-xs font-mono"
-              />
-              <button
-                type="button"
-                disabled={vacuuming || !sqliteTarget.trim()}
-                onClick={() => void runSqliteVacuum()}
-                className="btn-primary h-9 px-4 rounded-xl text-xs font-semibold"
-              >
-                {vacuuming ? (lang === 'zh_cn' ? '压缩中…' : 'Compacting…') : lang === 'zh_cn' ? '安全无损压缩' : 'Lossless VACUUM'}
-              </button>
-            </div>
-          </div>
-        )}
-      </LiquidGlassCard>
+      </section>
     </div>
   );
 }

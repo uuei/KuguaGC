@@ -296,6 +296,7 @@ impl GuiController {
 
     pub fn shutdown(&self) {
         self.scan_control.request_cancel();
+        self.update_cancel.store(true, Ordering::Relaxed);
         self.bg_stop.store(true, Ordering::Relaxed);
         let (lock, cvar) = &*self.bg_wake;
         if let Ok(mut guard) = lock.lock() {
@@ -310,6 +311,40 @@ impl GuiController {
         if self.current_config().governor.restore_on_exit {
             self.backend.restore_on_exit();
         }
+    }
+
+    /// Bounded shutdown guaranteed to return within `timeout` so right-clicking the Windows tray
+    /// icon to exit can NEVER hang or leave a zombie `KuguaGC.exe` process behind.
+    pub fn shutdown_bounded(self: &Arc<Self>, timeout: Duration) {
+        self.scan_control.request_cancel();
+        self.update_cancel.store(true, Ordering::Relaxed);
+        self.bg_stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.bg_wake;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+            cvar.notify_all();
+        }
+
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_clone = Arc::clone(&done);
+        let ctrl = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("kugua-shutdown".to_string())
+            .spawn(move || {
+                ctrl.shutdown();
+                let (dlock, dcvar) = &*done_clone;
+                if let Ok(mut finished) = dlock.lock() {
+                    *finished = true;
+                    dcvar.notify_all();
+                }
+            });
+
+        let (dlock, dcvar) = &*done;
+        if let Ok(guard) = dlock.lock() {
+            if !*guard {
+                let _ = dcvar.wait_timeout(guard, timeout);
+            }
+        };
     }
 
     pub fn handle_rpc(self: &Arc<Self>, method: &str, params: Value) -> Result<Value, String> {

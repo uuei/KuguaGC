@@ -205,7 +205,14 @@ export const backend = {
   openReleaseUrl: (url: string) => rpc<{ ok: boolean }>('open_release_url', { url }),
   relaunchElevated: () => rpc<{ ok: boolean }>('relaunch_elevated'),
   windowAction: (
-    action: 'drag' | 'minimize' | 'toggle_maximize' | 'close_to_tray' | 'exit_and_restore',
+    action:
+      | 'drag'
+      | 'minimize'
+      | 'toggle_maximize'
+      | 'close_to_tray'
+      | 'exit_and_restore'
+      | 'theme_dark'
+      | 'theme_light',
   ) => rpc<{ ok: boolean }>('window_action', { action }),
 };
 

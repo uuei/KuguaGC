@@ -66,8 +66,14 @@ pub fn run(backend: BackendBridge, port: u16) -> anyhow::Result<()> {
 
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr)?;
-    tracing::info!("KuguaGC v2.0.0 Liquid Glass preview server listening on http://{addr}");
-    println!("KuguaGC Liquid Glass UI running at http://{addr}");
+    tracing::info!(
+        "KuguaGC v{} preview server listening on http://{addr}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "KuguaGC v{} UI running at http://{addr}",
+        env!("CARGO_PKG_VERSION")
+    );
 
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
